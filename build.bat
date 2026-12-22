@@ -1,0 +1,59 @@
+@echo off
+setlocal EnableDelayedExpansion
+cd /d "%~dp0"
+
+echo === ds4bt2usb build (all x64 proxy DLLs) ===
+
+set "GCC_BIN="
+where gcc >nul 2>nul
+if not errorlevel 1 (
+    set "GCC_BIN=gcc"
+) else (
+    for /d %%D in ("%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*") do (
+        if exist "%%D\mingw64\bin\gcc.exe" (
+            set "PATH=%%D\mingw64\bin;!PATH!"
+            set "GCC_BIN=%%D\mingw64\bin\gcc.exe"
+        )
+    )
+)
+
+if not defined GCC_BIN (
+    echo ERROR: MinGW-w64 gcc not found.
+    echo Install via: winget install BrechtSanders.WinLibs.POSIX.UCRT
+    exit /b 1
+)
+
+echo [MinGW-w64] Using: !GCC_BIN!
+
+if not exist "dist" mkdir "dist"
+
+for %%P in (winmm version dinput8 dsound winhttp xinput1_3 xinput1_4) do (
+    echo [Build] %%P.dll...
+    gcc -shared -O2 -Wall -Wextra -Wno-cast-function-type -DDS4_PROXY_NAME="\"%%P.dll\"" ^
+        -o "dist\%%P.dll" ^
+        dllmain.c hooks.c "proxies\%%P_proxy.c" "proxies\%%P_stubs.S" ds4_protocol.c "proxies\%%P.def" ^
+        -lsetupapi -lkernel32 -luser32 -Wl,--subsystem,windows
+    if errorlevel 1 (
+        echo FAILED: %%P.dll
+        exit /b 1
+    )
+)
+
+copy /Y "ds4bt2usb.ini" "dist\ds4bt2usb.ini" >nul
+
+echo [Build] test_protocol.exe...
+gcc -O2 -Wall -Wextra -o test_protocol.exe test_protocol.c ds4_protocol.c
+if errorlevel 1 (
+    echo TEST BUILD FAILED
+    exit /b 1
+)
+
+echo [Test] Running test_protocol.exe...
+test_protocol.exe
+if errorlevel 1 (
+    echo TESTS FAILED
+    exit /b 1
+)
+
+echo DONE: All 7 proxy DLLs and ds4bt2usb.ini are in dist\
+exit /b 0

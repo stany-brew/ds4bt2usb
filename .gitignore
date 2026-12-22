@@ -1,0 +1,11 @@
+# Build outputs
+dist/
+build/
+*.exe
+*.dll
+*.o
+*.obj
+*.lib
+*.exp
+*.pdb
+*.log

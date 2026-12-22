@@ -1,0 +1,13 @@
+LIBRARY xinput1_3
+EXPORTS
+    XInputGetState = stub_xinput1_3_XInputGetState @2
+    XInputSetState = stub_xinput1_3_XInputSetState @3
+    XInputGetCapabilities = stub_xinput1_3_XInputGetCapabilities @4
+    XInputEnable = stub_xinput1_3_XInputEnable @5
+    XInputGetDSoundAudioDeviceGuids = stub_xinput1_3_XInputGetDSoundAudioDeviceGuids @6
+    XInputGetBatteryInformation = stub_xinput1_3_XInputGetBatteryInformation @7
+    XInputGetKeystroke = stub_xinput1_3_XInputGetKeystroke @8
+    Ordinal_100 = stub_xinput1_3_ord_100 @100 NONAME
+    Ordinal_101 = stub_xinput1_3_ord_101 @101 NONAME
+    Ordinal_102 = stub_xinput1_3_ord_102 @102 NONAME
+    Ordinal_103 = stub_xinput1_3_ord_103 @103 NONAME

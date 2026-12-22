@@ -1,0 +1,78 @@
+#ifndef DS4_PROTOCOL_H
+#define DS4_PROTOCOL_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DS4_VID          0x054C
+#define DS4_PID_V1       0x05C4
+#define DS4_PID_V2       0x09CC
+
+#define DS4_USB_INPUT_LEN     64
+#define DS4_USB_OUTPUT_LEN    32
+#define DS4_USB_FEATURE_LEN   64
+
+#define DS4_BT_INPUT_SHORT_LEN 10
+#define DS4_BT_INPUT_FULL_LEN  78
+#define DS4_BT_OUTPUT_LEN      78
+#define DS4_BT_MAX_REPORT_LEN  547
+
+#define DS4_REPORT_USB_INPUT       0x01
+#define DS4_REPORT_USB_OUTPUT      0x05
+#define DS4_REPORT_USB_CALIB       0x02
+#define DS4_REPORT_USB_MAC         0x12
+
+#define DS4_REPORT_BT_INPUT_SHORT  0x01
+#define DS4_REPORT_BT_INPUT_FULL   0x11
+#define DS4_REPORT_BT_OUTPUT       0x11
+#define DS4_REPORT_BT_CALIB        0x05
+#define DS4_REPORT_BT_MAC          0x09
+
+#define DS4_BT_CRC_SEED_INPUT      0xA1
+#define DS4_BT_CRC_SEED_OUTPUT     0xA2
+#define DS4_BT_CRC_SEED_FEATURE    0xA3
+
+/* Standard IEEE 802.3 CRC-32 with a single leading BT HID header byte. */
+uint32_t ds4_crc32_with_seed(uint8_t seed_byte, const uint8_t *data, size_t len);
+
+/* Verify CRC-32 at the end of a BT report (last 4 bytes, little-endian). */
+bool ds4_verify_bt_crc(uint8_t seed_byte, const uint8_t *report, size_t report_len);
+
+/* Translate DS4 BT input report (0x11 78-byte OR 0x01 10-byte) -> USB 0x01 64-byte report. */
+bool ds4_bt_input_to_usb(const uint8_t *bt_buf, size_t bt_len, uint8_t usb_out[DS4_USB_INPUT_LEN]);
+
+/* Translate DS4 USB output report (0x05, >=11 bytes) -> BT 0x11 78-byte report with CRC-32. */
+bool ds4_usb_output_to_bt(const uint8_t *usb_buf, size_t usb_len, uint8_t bt_out[DS4_BT_OUTPUT_LEN]);
+
+/* Build a DS4 BT output report (0x11, 78 bytes) directly from rumble/LED parameters. */
+void ds4_build_bt_output(
+    uint8_t rumble_right,
+    uint8_t rumble_left,
+    uint8_t led_r,
+    uint8_t led_g,
+    uint8_t led_b,
+    uint8_t flash_on,
+    uint8_t flash_off,
+    uint8_t flags,
+    uint8_t bt_out[DS4_BT_OUTPUT_LEN]);
+
+/* Translate DS4 BT calibration feature report (0x05, 41 bytes) -> USB 0x02 (37 bytes). */
+bool ds4_bt_calib_to_usb(const uint8_t *bt_calib, size_t bt_len, uint8_t *usb_out, size_t usb_len);
+
+/* Translate DS4 BT MAC feature report (0x09, >=7 bytes) -> USB 0x12 (16 bytes). */
+bool ds4_bt_mac_to_usb(const uint8_t *bt_mac, size_t bt_len, uint8_t *usb_out, size_t usb_len);
+
+static inline bool ds4_is_vid_pid(uint16_t vid, uint16_t pid) {
+    return vid == DS4_VID && (pid == DS4_PID_V1 || pid == DS4_PID_V2);
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DS4_PROTOCOL_H */
