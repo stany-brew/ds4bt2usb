@@ -7,12 +7,16 @@ foreach(PROXY winmm version dinput8 dsound winhttp xinput1_3 xinput1_4)
     add_library(${PROXY} SHARED
         dllmain.c
         hooks.c
+        xinput_bridge.c
         ds4_protocol.c
         proxies/${PROXY}_proxy.c
         proxies/${PROXY}_stubs.S
         proxies/${PROXY}.def
     )
     target_compile_definitions(${PROXY} PRIVATE DS4_PROXY_NAME="${PROXY}.dll")
+    if(PROXY MATCHES "^xinput")
+        target_compile_definitions(${PROXY} PRIVATE DS4_XI=${PROXY})
+    endif()
     target_link_libraries(${PROXY} PRIVATE setupapi kernel32 user32)
     set_target_properties(${PROXY} PROPERTIES OUTPUT_NAME "${PROXY}" PREFIX "")
 endforeach()

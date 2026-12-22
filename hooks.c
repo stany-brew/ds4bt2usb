@@ -1239,7 +1239,7 @@ static void *lookup_hook(const char *name) {
             return g_hook_table[i].hook_fn;
         }
     }
-    return NULL;
+    return ds4_bridge_lookup(name);
 }
 
 static FARPROC WINAPI hook_GetProcAddress(HMODULE mod, LPCSTR proc_name) {
@@ -1306,9 +1306,21 @@ static bool is_system_module(HMODULE mod) {
     return false;
 }
 
+/* .NET Framework runtime: resolves every P/Invoke target through its own GetProcAddress import. */
+static bool is_clr_module(HMODULE mod) {
+    return mod == GetModuleHandleW(L"clr.dll") || mod == GetModuleHandleW(L"mscorwks.dll");
+}
+
 void ds4_hooks_patch_module(HMODULE mod) {
     if (!mod || mod == g_self_module) return;
-    if (is_system_module(mod)) return;
+
+    /* System modules stay untouched, except that in the CLR we redirect GetProcAddress (only),
+     * so that native functions called by C# games via DllImport get our hooks too. */
+    bool gpa_only = false;
+    if (is_system_module(mod)) {
+        if (!is_clr_module(mod)) return;
+        gpa_only = true;
+    }
 
     BYTE *base = (BYTE *)mod;
     PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
@@ -1333,6 +1345,7 @@ void ds4_hooks_patch_module(HMODULE mod) {
             const char *fn = (const char *)ibn->Name;
             void *hk = lookup_hook(fn);
             if (!hk) continue;
+            if (gpa_only && strcmp(fn, "GetProcAddress") != 0) continue;
 
             void **slot = (void **)&iat_t->u1.Function;
             if (*slot == hk) continue;
@@ -1365,6 +1378,27 @@ void ds4_hooks_patch_module(HMODULE mod) {
         WCHAR mname[MAX_PATH];
         GetModuleFileNameW(mod, mname, MAX_PATH);
         ds4_log("Patched %d IAT entries in %ls", patched, mname);
+    }
+}
+
+/* The load notification only covers DLLs loaded after us. If the game pulled this proxy in through
+ * another DLL (SDL2.dll loads XInput at runtime), that DLL is already mapped and has to be patched
+ * explicitly. */
+static void patch_already_loaded_modules(HMODULE k32) {
+    typedef BOOL (WINAPI *PFN_EnumProcessModules)(HANDLE, HMODULE *, DWORD, LPDWORD);
+    PFN_EnumProcessModules enum_mods =
+        (PFN_EnumProcessModules)GetProcAddress(k32, "K32EnumProcessModules");
+    if (!enum_mods) return;
+
+    static HMODULE mods[1024];
+    DWORD needed = 0;
+    if (!enum_mods(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
+        ds4_log("EnumProcessModules failed err=%lu", GetLastError());
+        return;
+    }
+    if (needed > sizeof(mods)) needed = sizeof(mods);
+    for (DWORD i = 0; i < needed / sizeof(HMODULE); i++) {
+        if (mods[i] != GetModuleHandleW(NULL)) ds4_hooks_patch_module(mods[i]);
     }
 }
 
@@ -1441,6 +1475,7 @@ void ds4_hooks_init(void) {
     /* Patch the host executable immediately (no LoadLibrary under loader lock). */
     HMODULE exe = GetModuleHandleW(NULL);
     ds4_hooks_patch_module(exe);
+    if (k32 && g_cfg.hook_loaded_modules) patch_already_loaded_modules(k32);
 }
 
 VOID CALLBACK ds4_dll_notify_cb(ULONG reason, const void *data, PVOID ctx) {

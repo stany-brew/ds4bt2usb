@@ -29,9 +29,12 @@ if not exist "dist" mkdir "dist"
 
 for %%P in (winmm version dinput8 dsound winhttp xinput1_3 xinput1_4) do (
     echo [Build] %%P.dll...
-    gcc -shared -O2 -Wall -Wextra -Wno-cast-function-type -DDS4_PROXY_NAME="\"%%P.dll\"" ^
+    set "XI="
+    if "%%P"=="xinput1_3" set "XI=-DDS4_XI=%%P"
+    if "%%P"=="xinput1_4" set "XI=-DDS4_XI=%%P"
+    gcc -shared -O2 -Wall -Wextra -Wno-cast-function-type !XI! -DDS4_PROXY_NAME="\"%%P.dll\"" ^
         -o "dist\%%P.dll" ^
-        dllmain.c hooks.c "proxies\%%P_proxy.c" "proxies\%%P_stubs.S" ds4_protocol.c "proxies\%%P.def" ^
+        dllmain.c hooks.c xinput_bridge.c "proxies\%%P_proxy.c" "proxies\%%P_stubs.S" ds4_protocol.c "proxies\%%P.def" ^
         -lsetupapi -lkernel32 -luser32 -Wl,--subsystem,windows
     if errorlevel 1 (
         echo FAILED: %%P.dll

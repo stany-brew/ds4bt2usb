@@ -19,6 +19,7 @@ typedef struct ds4_config_s {
     int led_b;
     int verify_crc;         /* 0 = accept even if BT stack strips/modifies CRC, 1 = strict */
     int hook_loaded_modules;
+    int xinput_bridge;      /* xinput proxies only: expose the pad as XInput user 0 */
 } ds4_config_t;
 
 extern ds4_config_t g_cfg;
@@ -33,5 +34,8 @@ void ds4_hooks_shutdown(bool process_terminating);
 void ds4_hooks_patch_module(HMODULE mod);
 
 void ds4_proxy_ensure_loaded(void);
+
+void ds4_bridge_install(void);
+void *ds4_bridge_lookup(const char *name);
 
 #endif /* DS4_PROXY_H */

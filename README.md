@@ -6,6 +6,8 @@
 
 Tested live on **Sifu** (`libScePad.dll` + `winmm.dll`): lightbar, analog sticks, buttons, rumble, and IMU calibration work directly over Bluetooth as if the controller were plugged in via USB.
 
+Tested live on **Transistor** (`xinput1_4.dll` + `XInputBridge=1`), a game with no working native DS4 support: see [XInput Bridge](#xinput-bridge-transistor-example).
+
 ---
 
 ## Why This Exists
@@ -48,8 +50,8 @@ Choose **one** DLL that the target game imports (and that does **not** already e
 | `dinput8.dll` | 6 | Older/mid-gen engines (Capcom, FromSoft, etc.) |
 | `dsound.dll` | 12 | Games importing DirectSound |
 | `winhttp.dll` | 92 | Modern engines and titles importing WinHTTP |
-| `xinput1_3.dll` | 11 (incl. `@100–@103`) | UE3/UE4 and older titles (only if no local `xinput1_3.dll` exists) |
-| `xinput1_4.dll` | 14 (incl. `@100–@109`) | Modern Windows 10/11 titles |
+| `xinput1_3.dll` | 11 (incl. `@100–@103`) | UE3/UE4 and older titles (only if no local `xinput1_3.dll` exists); supports the [XInput bridge](#xinput-bridge-transistor-example) |
+| `xinput1_4.dll` | 14 (incl. `@100–@109`) | Modern Windows 10/11 titles and SDL2 games (Transistor); supports the [XInput bridge](#xinput-bridge-transistor-example) |
 
 ---
 
@@ -75,6 +77,56 @@ Choose **one** DLL that the target game imports (and that does **not** already e
 | `LedR` / `LedG` / `LedB` | `30` / `180` / `255` | Initial lightbar color (`0–255`). |
 | `VerifyCrc` | `0` | Verify CRC-32 on incoming BT `0x11` packets (`0` is safer on Windows BT stacks). |
 | `HookLoadedModules` | `1` | Patch dynamically / delay-loaded DLLs (e.g., `libScePad.dll`). |
+| `XInputBridge` | `0` | `xinput1_3.dll` / `xinput1_4.dll` only: expose the DS4 as XInput controller #1. See [XInput Bridge](#xinput-bridge-transistor-example). |
+
+---
+
+## XInput Bridge (Transistor example)
+
+The default mode targets games that read the DualShock 4 themselves through HID / `libScePad.dll`. Games that only see controllers through XInput or SDL2 cannot be fixed that way: the log is there, the hooks are in place, but no controller shows up.
+
+For those, `xinput1_4.dll` and `xinput1_3.dll` include a bridge (`XInputBridge=1`, off by default). It reads the DS4 over HID and presents it to the game as XInput controller #1, with no drivers or background apps:
+
+- works in both full (`0x11`) and short (`0x01`) Bluetooth report modes;
+- supports sticks, triggers, buttons (including PS), rumble, and hot-plugging;
+- real XInput controllers stay available, shifted by one slot;
+- hides the DirectInput duplicate of the pad from SDL2, and reports the DS4 GUID to games that choose button glyphs by GUID, so they show PlayStation glyphs.
+
+The touchpad and gyro are not available through the bridge: XInput has no equivalent.
+
+### Transistor step by step
+
+1. Close the game and check in Task Manager that no `Transistor.exe` processes are left.
+2. Copy `dist\xinput1_4.dll` and `dist\ds4bt2usb.ini` into `...\Transistor\x64` (the 64-bit version of the game). No other ds4bt2usb DLLs should be there.
+3. Set `XInputBridge=1` in `ds4bt2usb.ini`.
+4. Close DS4Windows and disable Steam Input for the game so they do not grab the controller.
+5. Connect the DS4 over Bluetooth and launch the game.
+
+`ds4bt2usb.log` should contain:
+
+```text
+XInput bridge enabled
+Bridge: opened pad PID=09CC via Bluetooth
+Bridge: receiving input report 0x11 (...)
+Bridge: first button press, XInput mask 0x1000
+```
+
+Why this DLL: the game ships `libScePad_x64.dll`, and `MonoGame.Framework.Windows.dll` declares its functions but never calls them. All input goes through `SDL2.dll`, which loads `XInput1_4.dll` by name and so picks it up from the game folder. `dinput8.dll` does not help here: it is loaded through COM by its full `System32` path.
+
+### Which DLL to use for the bridge
+
+- `xinput1_4.dll` — first choice: SDL2 tries it before the others.
+- `xinput1_3.dll` — for games that ask for it specifically. SDL2 only falls back to it when the system has no `xinput1_4.dll`.
+
+### Troubleshooting
+
+| In the log | What to do |
+| :--- | :--- |
+| No log at all | The DLL was not loaded: it is not next to the game's `.exe`, the game is 32-bit (the DLLs are 64-bit only), or it does not use XInput |
+| No `XInput bridge enabled` | `XInputBridge=1` is not set, the INI is not next to the `.exe`, or a different DLL is in use |
+| `Bridge: no usable Sony pad` | The controller is not connected over Bluetooth, or another program (e.g. HidHide) hides it |
+| `found but cannot be opened, err=...` | The controller is in use: close DS4Windows and similar programs |
+| Pad opened, but nothing happens in the game | The game may not use XInput: set `XInputBridge=0` and try another DLL |
 
 ---
 
@@ -106,6 +158,7 @@ ds4bt2usb/
 ├── ds4_proxy.h           # Shared proxy/config interface
 ├── dllmain.c             # DllMain entry point, INI config loader, logger
 ├── hooks.c               # IAT patcher, DLL load notifier, HID/SetupAPI/File I/O hooks
+├── xinput_bridge.c       # DS4 -> XInput bridge (xinput1_3 / xinput1_4 only)
 ├── proxies/              # Generated .def, _proxy.c, and x64 _stubs.S for all 7 DLLs
 ├── gen_proxies.ps1       # PowerShell generator for System32 proxy wrappers
 ├── test_protocol.c       # Unit tests for report translation & CRC-32
@@ -129,6 +182,7 @@ DualSense (`0x0CE6`) and DualSense Edge (`0x0DF2`) use a different Bluetooth/USB
 ## Limitations & Warnings
 
 - **Do not use in online games with anti-cheat** (EAC, BattlEye, Vanguard, etc.). Dropping custom system DLL proxies into an anti-cheat-protected folder can block launch or trigger a ban.
-- **Native DS4 games only.** If a game only supports XInput (Xbox controllers) and has no wired DualShock 4 support, this proxy won't translate DS4 → Xbox; use an XInput wrapper or DS4Windows instead.
+- **XInput-only games need the [XInput bridge](#xinput-bridge-transistor-example)**, which exists only in `xinput1_3.dll` and `xinput1_4.dll`. If a game loads another XInput version (`xinput9_1_0.dll`, etc.), use DS4Windows instead.
+- Enable the bridge only for games without native DS4 support; otherwise the game may see the controller twice.
 - Games reading DS4 exclusively via `DirectInput8` (bypassing raw `HID.DLL`) are not currently hooked.
 - Licensed under the [MIT License](LICENSE).

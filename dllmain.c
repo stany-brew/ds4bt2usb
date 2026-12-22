@@ -40,6 +40,7 @@ void ds4_load_config(HMODULE self) {
     g_cfg.led_b               = GetPrivateProfileIntW(L"ds4bt2usb", L"LedB", 255, ini);
     g_cfg.verify_crc          = GetPrivateProfileIntW(L"ds4bt2usb", L"VerifyCrc", 0, ini);
     g_cfg.hook_loaded_modules = GetPrivateProfileIntW(L"ds4bt2usb", L"HookLoadedModules", 1, ini);
+    g_cfg.xinput_bridge       = GetPrivateProfileIntW(L"ds4bt2usb", L"XInputBridge", 0, ini);
 
     if (g_cfg.enable_log) {
         WCHAR log_path[MAX_PATH];
@@ -94,10 +95,16 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self_module = hModule;
         DisableThreadLibraryCalls(hModule);
+        /* Games often LoadLibrary/FreeLibrary xinput while probing for pads. Patched IATs and the
+         * bridge thread live in this DLL, so it must never be unmapped before the process exits. */
+        HMODULE pinned = NULL;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           (LPCWSTR)(void *)&g_self_module, &pinned);
         ds4_load_config(hModule);
         ds4_proxy_ensure_loaded();
         ds4_log("ds4bt2usb %s proxy attached (spoofPath=%d forcePid=0x%04X forceVer=0x%04X verifyCrc=%d)",
                 DS4_PROXY_NAME, g_cfg.spoof_device_path, g_cfg.force_pid, g_cfg.force_version, g_cfg.verify_crc);
+        ds4_bridge_install();
         ds4_hooks_init();
     } else if (reason == DLL_PROCESS_DETACH) {
         ds4_log("ds4bt2usb detaching (terminating=%d)", reserved != NULL ? 1 : 0);
