@@ -118,6 +118,14 @@ ds4bt2usb/
 
 ---
 
+## DualSense (PS5) Support
+
+**Not supported yet.** Currently `ds4bt2usb` only handles **DualShock 4** (`VID 0x054C`, `PID 0x05C4` / `0x09CC`).
+
+DualSense (`0x0CE6`) and DualSense Edge (`0x0DF2`) use a different Bluetooth/USB HID protocol (report ID `0x31` on BT vs `0x01`/`0x02` on USB, different byte layouts, firmware report `0x20`, and adaptive trigger payloads). Adding DualSense translation via the same proxy-DLL approach is technically possible and may be added in a future version (note: USB voice-coil audio haptics are not available over Bluetooth, only standard rumble, lightbar, adaptive triggers, touchpad, and IMU).
+
+---
+
 ## Limitations & Warnings
 
 - **Do not use in online games with anti-cheat** (EAC, BattlEye, Vanguard, etc.). Dropping custom system DLL proxies into an anti-cheat-protected folder can block launch or trigger a ban.
