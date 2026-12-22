@@ -137,6 +137,11 @@ bool ds4_usb_output_to_bt(const uint8_t *usb_buf, size_t usb_len, uint8_t bt_out
     size_t copy_len = (usb_len - 1 < 10) ? (usb_len - 1) : 10;
     memcpy(bt_out + 3, usb_buf + 1, copy_len);
 
+    /* Ensure rumble enable bit (0x01) is set when motor values are non-zero. */
+    if (bt_out[6] != 0 || bt_out[7] != 0) {
+        bt_out[3] |= 0x01;
+    }
+
     uint32_t crc = ds4_crc32_with_seed(DS4_BT_CRC_SEED_OUTPUT, bt_out, DS4_BT_OUTPUT_LEN - 4);
     write_le32(bt_out + DS4_BT_OUTPUT_LEN - 4, crc);
     return true;
@@ -206,5 +211,94 @@ bool ds4_bt_mac_to_usb(const uint8_t *bt_mac, size_t bt_len, uint8_t *usb_out, s
     if (copy_len >= 16 && bt_len >= 16) {
         memcpy(usb_out + 10, bt_mac + 10, 6);
     }
+    return true;
+}
+
+bool ds5_bt_input_to_usb(const uint8_t *bt_buf, size_t bt_len, uint8_t usb_out[DS4_USB_INPUT_LEN]) {
+    if (!bt_buf || !usb_out || bt_len < DS4_BT_INPUT_SHORT_LEN) {
+        return false;
+    }
+
+    uint8_t id = bt_buf[0];
+    memset(usb_out, 0, DS4_USB_INPUT_LEN);
+
+    if (id == DS5_REPORT_BT_INPUT_FULL) {
+        /* DualSense BT 0x31:
+         *   [0]     = 0x31 (Report ID)
+         *   [1]     = seq/tag byte (e.g., 0xE1)
+         *   [2..64] = identical to USB 0x01 payload [1..63]
+         *   [74..77]= CRC-32 (seed 0xA1)
+         */
+        if (bt_len < 65) return false;
+        usb_out[0] = DS5_REPORT_USB_INPUT;
+        memcpy(usb_out + 1, bt_buf + 2, 63);
+        return true;
+    }
+
+    if (id == DS4_REPORT_BT_INPUT_SHORT) {
+        size_t copy_len = bt_len < DS4_BT_INPUT_SHORT_LEN ? bt_len : DS4_BT_INPUT_SHORT_LEN;
+        memcpy(usb_out, bt_buf, copy_len);
+        usb_out[0] = DS5_REPORT_USB_INPUT;
+        return true;
+    }
+
+    return false;
+}
+
+void ds5_build_bt_output(
+    uint8_t rumble_right,
+    uint8_t rumble_left,
+    uint8_t led_r,
+    uint8_t led_g,
+    uint8_t led_b,
+    uint8_t seq_no,
+    uint8_t bt_out[DS4_BT_OUTPUT_LEN])
+{
+    memset(bt_out, 0, DS4_BT_OUTPUT_LEN);
+    bt_out[0]  = DS5_REPORT_BT_OUTPUT;              /* 0x31 */
+    bt_out[1]  = (uint8_t)((seq_no & 0x0Fu) << 4);  /* upper 4 bits: rolling sequence */
+    bt_out[2]  = DS5_OUTPUT_TAG;                    /* 0x10 */
+    /* common payload starts at [3]: */
+    bt_out[3]  = 0x03; /* valid_flag0: compat rumble + motor enable */
+    bt_out[4]  = 0x04; /* valid_flag1: lightbar control enable */
+    bt_out[5]  = rumble_right;
+    bt_out[6]  = rumble_left;
+    bt_out[47] = led_r;
+    bt_out[48] = led_g;
+    bt_out[49] = led_b;
+
+    uint32_t crc = ds4_crc32_with_seed(DS4_BT_CRC_SEED_OUTPUT, bt_out, DS4_BT_OUTPUT_LEN - 4);
+    write_le32(bt_out + DS4_BT_OUTPUT_LEN - 4, crc);
+}
+
+bool ds5_usb_output_to_bt(const uint8_t *usb_buf, size_t usb_len, uint8_t seq_no, uint8_t bt_out[DS4_BT_OUTPUT_LEN]) {
+    if (!usb_buf || !bt_out || usb_len < 2) {
+        return false;
+    }
+    if (usb_buf[0] != DS5_REPORT_USB_OUTPUT) {
+        return false;
+    }
+
+    /* USB 0x02 layout (48B): [0]=0x02, [1..47]=common payload (47B)
+     * BT  0x31 layout (78B): [0]=0x31, [1]=seq_tag, [2]=0x10, [3..49]=common payload, [74..77]=CRC-32 (seed 0xA2)
+     */
+    memset(bt_out, 0, DS4_BT_OUTPUT_LEN);
+    bt_out[0] = DS5_REPORT_BT_OUTPUT;
+    bt_out[1] = (uint8_t)((seq_no & 0x0Fu) << 4);
+    bt_out[2] = DS5_OUTPUT_TAG;
+    size_t copy_len = (usb_len - 1 < 47) ? (usb_len - 1) : 47;
+    memcpy(bt_out + 3, usb_buf + 1, copy_len);
+
+    /* DualSense over BT needs BOTH COMPATIBLE_VIBRATION (0x01) and HAPTICS_SELECT (0x02)
+     * for classic rumble motors to engage. libScePad in USB mode often sets only 0x01. */
+    if ((bt_out[3] & 0x01) != 0) {
+        bt_out[3] |= 0x02;
+    }
+    if (bt_out[5] != 0 || bt_out[6] != 0) {
+        bt_out[3] |= 0x03;
+    }
+
+    uint32_t crc = ds4_crc32_with_seed(DS4_BT_CRC_SEED_OUTPUT, bt_out, DS4_BT_OUTPUT_LEN - 4);
+    write_le32(bt_out + DS4_BT_OUTPUT_LEN - 4, crc);
     return true;
 }

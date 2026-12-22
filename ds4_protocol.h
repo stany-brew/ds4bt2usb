@@ -12,10 +12,13 @@ extern "C" {
 #define DS4_VID          0x054C
 #define DS4_PID_V1       0x05C4
 #define DS4_PID_V2       0x09CC
+#define DS5_PID          0x0CE6
+#define DS5_EDGE_PID     0x0DF2
 
 #define DS4_USB_INPUT_LEN     64
 #define DS4_USB_OUTPUT_LEN    32
 #define DS4_USB_FEATURE_LEN   64
+#define DS5_USB_OUTPUT_LEN    48
 
 #define DS4_BT_INPUT_SHORT_LEN 10
 #define DS4_BT_INPUT_FULL_LEN  78
@@ -32,6 +35,12 @@ extern "C" {
 #define DS4_REPORT_BT_OUTPUT       0x11
 #define DS4_REPORT_BT_CALIB        0x05
 #define DS4_REPORT_BT_MAC          0x09
+
+#define DS5_REPORT_USB_INPUT       0x01
+#define DS5_REPORT_USB_OUTPUT      0x02
+#define DS5_REPORT_BT_INPUT_FULL   0x31
+#define DS5_REPORT_BT_OUTPUT       0x31
+#define DS5_OUTPUT_TAG             0x10
 
 #define DS4_BT_CRC_SEED_INPUT      0xA1
 #define DS4_BT_CRC_SEED_OUTPUT     0xA2
@@ -67,8 +76,32 @@ bool ds4_bt_calib_to_usb(const uint8_t *bt_calib, size_t bt_len, uint8_t *usb_ou
 /* Translate DS4 BT MAC feature report (0x09, >=7 bytes) -> USB 0x12 (16 bytes). */
 bool ds4_bt_mac_to_usb(const uint8_t *bt_mac, size_t bt_len, uint8_t *usb_out, size_t usb_len);
 
+/* Translate DualSense BT input report (0x31 78-byte OR 0x01 10-byte) -> USB 0x01 64-byte report. */
+bool ds5_bt_input_to_usb(const uint8_t *bt_buf, size_t bt_len, uint8_t usb_out[DS4_USB_INPUT_LEN]);
+
+/* Translate DualSense USB output report (0x02, up to 48 bytes) -> BT 0x31 78-byte report with CRC-32. */
+bool ds5_usb_output_to_bt(const uint8_t *usb_buf, size_t usb_len, uint8_t seq_no, uint8_t bt_out[DS4_BT_OUTPUT_LEN]);
+
+/* Build a DualSense BT output report (0x31, 78 bytes) directly from rumble/LED parameters. */
+void ds5_build_bt_output(
+    uint8_t rumble_right,
+    uint8_t rumble_left,
+    uint8_t led_r,
+    uint8_t led_g,
+    uint8_t led_b,
+    uint8_t seq_no,
+    uint8_t bt_out[DS4_BT_OUTPUT_LEN]);
+
 static inline bool ds4_is_vid_pid(uint16_t vid, uint16_t pid) {
     return vid == DS4_VID && (pid == DS4_PID_V1 || pid == DS4_PID_V2);
+}
+
+static inline bool ds5_is_vid_pid(uint16_t vid, uint16_t pid) {
+    return vid == DS4_VID && (pid == DS5_PID || pid == DS5_EDGE_PID);
+}
+
+static inline bool sony_is_vid_pid(uint16_t vid, uint16_t pid) {
+    return ds4_is_vid_pid(vid, pid) || ds5_is_vid_pid(vid, pid);
 }
 
 #ifdef __cplusplus

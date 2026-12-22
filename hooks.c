@@ -111,6 +111,8 @@ typedef struct ds4_device_s {
     HANDLE           handle;
     USHORT           vendor_id;
     USHORT           product_id;
+    bool             is_dualsense;
+    uint8_t          ds5_out_seq;
     bool             is_overlapped;
     DWORD            real_input_len;
     DWORD            real_output_len;
@@ -128,6 +130,7 @@ typedef struct ds4_device_s {
     bool             has_fresh;
     uint32_t         rx_count;
     uint32_t         tx_count;
+    uint32_t         tx_rumble_logs;
 
     LPOVERLAPPED     pending_ov;
     uint8_t         *pending_buf;
@@ -170,8 +173,12 @@ static bool is_ds4_bt_path_w(const WCHAR *path) {
                     (w_strstr_i(path, L"vid&054c") != NULL);
     bool has_pid  = (w_strstr_i(path, L"pid_05c4") != NULL) ||
                     (w_strstr_i(path, L"pid_09cc") != NULL) ||
+                    (w_strstr_i(path, L"pid_0ce6") != NULL) ||
+                    (w_strstr_i(path, L"pid_0df2") != NULL) ||
                     (w_strstr_i(path, L"pid&05c4") != NULL) ||
-                    (w_strstr_i(path, L"pid&09cc") != NULL);
+                    (w_strstr_i(path, L"pid&09cc") != NULL) ||
+                    (w_strstr_i(path, L"pid&0ce6") != NULL) ||
+                    (w_strstr_i(path, L"pid&0df2") != NULL);
     bool is_bt    = (w_strstr_i(path, L"bthenum") != NULL) ||
                     (w_strstr_i(path, L"bthhid") != NULL) ||
                     (w_strstr_i(path, L"00001124-0000-1000-8000-00805f9b34fb") != NULL) ||
@@ -192,6 +199,8 @@ static void apply_bt_path_spoof_w(WCHAR *str) {
         L"00000000-0000-0000-0000-000000000000");
     w_replace_i_same_len(str, L"vid&0002054c_pid&09cc", L"vid_054c&pid_09cc&usb");
     w_replace_i_same_len(str, L"vid&0002054c_pid&05c4", L"vid_054c&pid_05c4&usb");
+    w_replace_i_same_len(str, L"vid&0002054c_pid&0ce6", L"vid_054c&pid_0ce6&usb");
+    w_replace_i_same_len(str, L"vid&0002054c_pid&0df2", L"vid_054c&pid_0df2&usb");
 }
 
 static bool register_spoof_path_w(const WCHAR *real_path, WCHAR *out_spoof, size_t out_chars) {
@@ -289,12 +298,23 @@ static bool send_bt_output_report(ds4_device_t *dev, const uint8_t bt_out[DS4_BT
 
     if (ok) {
         dev->tx_count++;
-        if (dev->tx_count <= 5) {
-            ds4_log("TX BT 0x11 #%u (flags=0x%02X R=%u L=%u RGB=%u,%u,%u)",
-                dev->tx_count, bt_out[3], bt_out[6], bt_out[7], bt_out[8], bt_out[9], bt_out[10]);
+        bool has_rumble = dev->is_dualsense
+            ? (bt_out[5] != 0 || bt_out[6] != 0)
+            : (bt_out[6] != 0 || bt_out[7] != 0);
+        if (dev->tx_count <= 5 || (has_rumble && dev->tx_rumble_logs < 10)) {
+            if (has_rumble) dev->tx_rumble_logs++;
+            if (dev->is_dualsense) {
+                ds4_log("TX DS5 BT 0x31 #%u (seq=0x%02X f0=0x%02X f1=0x%02X R=%u L=%u RGB=%u,%u,%u)",
+                    dev->tx_count, bt_out[1], bt_out[3], bt_out[4], bt_out[5], bt_out[6],
+                    bt_out[47], bt_out[48], bt_out[49]);
+            } else {
+                ds4_log("TX BT 0x11 #%u (hw=0x%02X f0=0x%02X f1=0x%02X R=%u L=%u RGB=%u,%u,%u)",
+                    dev->tx_count, bt_out[1], bt_out[3], bt_out[4], bt_out[6], bt_out[7],
+                    bt_out[8], bt_out[9], bt_out[10]);
+            }
         }
     } else {
-        ds4_log("TX BT 0x11 failed, err=%lu", GetLastError());
+        ds4_log("TX BT 0x%02X failed, err=%lu", bt_out[0], GetLastError());
     }
     return ok ? true : false;
 }
@@ -302,7 +322,9 @@ static bool send_bt_output_report(ds4_device_t *dev, const uint8_t bt_out[DS4_BT
 /* ---- Background reader thread (reads BT 0x11 / 0x01 into internal 547-byte buffer) ---- */
 static DWORD WINAPI ds4_reader_thread(LPVOID param) {
     ds4_device_t *dev = (ds4_device_t *)param;
-    DWORD buf_size = dev->real_input_len > DS4_BT_MAX_REPORT_LEN ? dev->real_input_len : DS4_BT_MAX_REPORT_LEN;
+    DWORD buf_size = dev->is_dualsense
+        ? DS4_BT_INPUT_FULL_LEN
+        : (dev->real_input_len > DS4_BT_MAX_REPORT_LEN ? dev->real_input_len : DS4_BT_MAX_REPORT_LEN);
     uint8_t *raw = (uint8_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, buf_size);
     if (!raw) return 1;
 
@@ -352,15 +374,19 @@ static DWORD WINAPI ds4_reader_thread(LPVOID param) {
 
         if (!ok || got == 0) continue;
 
-        /* Optional CRC check for full 0x11 input report */
-        if (g_cfg.verify_crc && raw[0] == DS4_REPORT_BT_INPUT_FULL && got >= DS4_BT_INPUT_FULL_LEN) {
+        /* Optional CRC check for full BT input report (DS4 0x11 or DualSense 0x31) */
+        uint8_t full_id = dev->is_dualsense ? DS5_REPORT_BT_INPUT_FULL : DS4_REPORT_BT_INPUT_FULL;
+        if (g_cfg.verify_crc && raw[0] == full_id && got >= DS4_BT_INPUT_FULL_LEN) {
             if (!ds4_verify_bt_crc(DS4_BT_CRC_SEED_INPUT, raw, DS4_BT_INPUT_FULL_LEN)) {
                 continue;
             }
         }
 
         uint8_t usb[DS4_USB_INPUT_LEN];
-        if (!ds4_bt_input_to_usb(raw, got, usb)) continue;
+        bool converted = dev->is_dualsense
+            ? ds5_bt_input_to_usb(raw, got, usb)
+            : ds4_bt_input_to_usb(raw, got, usb);
+        if (!converted) continue;
 
         EnterCriticalSection(&dev->io_cs);
         memcpy(dev->latest_usb, usb, DS4_USB_INPUT_LEN);
@@ -421,14 +447,15 @@ static void try_track_ds4_handle(HANDLE h, const WCHAR *path, DWORD access, DWOR
     ZeroMemory(&attr, sizeof(attr));
     attr.Size = sizeof(attr);
     if (!orig_HidD_GetAttributes(h, &attr)) return;
-    if (!ds4_is_vid_pid(attr.VendorID, attr.ProductID)) return;
+    if (!sony_is_vid_pid(attr.VendorID, attr.ProductID)) return;
 
+    bool is_ds5   = ds5_is_vid_pid(attr.VendorID, attr.ProductID);
     bool looks_bt = is_ds4_bt_path_w(path);
     DWORD in_len = DS4_BT_MAX_REPORT_LEN;
     DWORD out_len = DS4_BT_OUTPUT_LEN;
 
     if (!looks_bt) {
-        ds4_log("Ignoring non-BT DS4 handle=%p (VID=%04X PID=%04X access=0x%lX path=%ls)",
+        ds4_log("Ignoring non-BT Sony handle=%p (VID=%04X PID=%04X access=0x%lX path=%ls)",
                 h, attr.VendorID, attr.ProductID, access, path ? path : L"?");
         return;
     }
@@ -443,7 +470,7 @@ static void try_track_ds4_handle(HANDLE h, const WCHAR *path, DWORD access, DWOR
     }
     if (slot < 0) {
         LeaveCriticalSection(&g_dev_cs);
-        ds4_log("No free device slots for DS4 BT handle=%p", h);
+        ds4_log("No free device slots for Sony BT handle=%p", h);
         return;
     }
 
@@ -454,6 +481,7 @@ static void try_track_ds4_handle(HANDLE h, const WCHAR *path, DWORD access, DWOR
     dev->handle = h;
     dev->vendor_id = attr.VendorID;
     dev->product_id = attr.ProductID;
+    dev->is_dualsense = is_ds5;
     dev->is_overlapped = (flags & FILE_FLAG_OVERLAPPED) != 0;
     dev->real_input_len = in_len;
     dev->real_output_len = out_len;
@@ -463,16 +491,18 @@ static void try_track_ds4_handle(HANDLE h, const WCHAR *path, DWORD access, DWOR
     InterlockedIncrement(&g_active_count);
     LeaveCriticalSection(&g_dev_cs);
 
-    ds4_log("TRACKED DS4 BT handle=%p VID=%04X PID=%04X access=0x%lX overlapped=%d",
-            h, attr.VendorID, attr.ProductID, access, dev->is_overlapped ? 1 : 0);
+    ds4_log("TRACKED %s BT handle=%p VID=%04X PID=%04X access=0x%lX overlapped=%d",
+            is_ds5 ? "DS5" : "DS4", h, attr.VendorID, attr.ProductID, access, dev->is_overlapped ? 1 : 0);
 
-    /* Query BT Feature Report 0x05 (41B) to enable full 0x11 reporting & cache calibration. */
+    /* Query BT Feature Report 0x05 (41B) to enable full 0x11 (DS4) or 0x31 (DS5) BT reporting. */
     if (orig_HidD_GetFeature) {
         uint8_t bt_calib[64];
         ZeroMemory(bt_calib, sizeof(bt_calib));
         bt_calib[0] = DS4_REPORT_BT_CALIB;
         if (orig_HidD_GetFeature(h, bt_calib, 41)) {
-            if (ds4_bt_calib_to_usb(bt_calib, 41, dev->cached_calib_usb, sizeof(dev->cached_calib_usb))) {
+            if (is_ds5) {
+                ds4_log("Enabled full DS5 BT 0x31 mode via Feature 0x05");
+            } else if (ds4_bt_calib_to_usb(bt_calib, 41, dev->cached_calib_usb, sizeof(dev->cached_calib_usb))) {
                 dev->has_cached_calib = true;
                 ds4_log("Enabled full BT 0x11 mode via Feature 0x05 and cached USB 0x02 calibration");
             }
@@ -483,9 +513,15 @@ static void try_track_ds4_handle(HANDLE h, const WCHAR *path, DWORD access, DWOR
 
     if (can_write && g_cfg.set_initial_led) {
         uint8_t led_pkt[DS4_BT_OUTPUT_LEN];
-        ds4_build_bt_output(0, 0,
-            (uint8_t)g_cfg.led_r, (uint8_t)g_cfg.led_g, (uint8_t)g_cfg.led_b,
-            0, 0, 0x02, led_pkt);
+        if (is_ds5) {
+            ds5_build_bt_output(0, 0,
+                (uint8_t)g_cfg.led_r, (uint8_t)g_cfg.led_g, (uint8_t)g_cfg.led_b,
+                dev->ds5_out_seq++, led_pkt);
+        } else {
+            ds4_build_bt_output(0, 0,
+                (uint8_t)g_cfg.led_r, (uint8_t)g_cfg.led_g, (uint8_t)g_cfg.led_b,
+                0, 0, 0x02, led_pkt);
+        }
         send_bt_output_report(dev, led_pkt);
     }
 
@@ -655,10 +691,13 @@ static BOOLEAN WINAPI hook_HidD_SetFeature(HANDLE h, PVOID buf, ULONG len) {
     if (dev && buf && len > 0) {
         const uint8_t *b = (const uint8_t *)buf;
         uint8_t id = b[0];
-        /* USB-only DS4 feature 0x14 (17B): on BT we already switched to full 0x11 mode via Feature 0x05.
-         * Accept it cleanly (so libScePad proceeds to Feature 0x02 calibration + ReadFile). */
-        if (id == 0x14 && len == 0x11) {
-            ds4_log("HidD_SetFeature(0x14, 17B) emulated OK on DS4 BT handle=%p", h);
+        /* USB-only DS4 feature 0x14 (17B) / DS5 feature 0x08 (48B):
+         * On BT we already switched to full 0x11 / 0x31 mode via Feature 0x05.
+         * Accept cleanly so libScePad proceeds to calibration + ReadFile. */
+        if ((!dev->is_dualsense && id == 0x14 && len == 0x11) ||
+            (dev->is_dualsense && id == 0x08 && len == 0x30)) {
+            ds4_log("HidD_SetFeature(0x%02X, %luB) emulated OK on %s BT handle=%p",
+                    id, len, dev->is_dualsense ? "DS5" : "DS4", h);
             return TRUE;
         }
         BOOLEAN ok = orig_HidD_SetFeature(h, buf, len);
@@ -695,11 +734,11 @@ static BOOLEAN WINAPI hook_HidD_GetSerialNumberString(HANDLE h, PVOID buf, ULONG
 
 static BOOLEAN WINAPI hook_HidD_GetAttributes(HANDLE h, PDS4_HIDD_ATTRIBUTES attr) {
     BOOLEAN ok = orig_HidD_GetAttributes(h, attr);
-    if (ok && attr && ds4_is_vid_pid(attr->VendorID, attr->ProductID)) {
-        bool tracked = (find_device(h) != NULL);
+    if (ok && attr && sony_is_vid_pid(attr->VendorID, attr->ProductID)) {
+        ds4_device_t *dev = find_device(h);
         USHORT orig_ver = attr->VersionNumber;
-        if (tracked) {
-            if (g_cfg.force_pid != 0) {
+        if (dev != NULL) {
+            if (!dev->is_dualsense && g_cfg.force_pid != 0) {
                 attr->ProductID = (USHORT)g_cfg.force_pid;
             }
             if (g_cfg.force_version != 0 && attr->VersionNumber == 0x0000) {
@@ -707,7 +746,7 @@ static BOOLEAN WINAPI hook_HidD_GetAttributes(HANDLE h, PDS4_HIDD_ATTRIBUTES att
             }
         }
         ds4_log("HidD_GetAttributes h=%p VID=%04X PID=%04X ver=%04X->%04X tracked=%d",
-                h, attr->VendorID, attr->ProductID, orig_ver, attr->VersionNumber, tracked ? 1 : 0);
+                h, attr->VendorID, attr->ProductID, orig_ver, attr->VersionNumber, dev ? 1 : 0);
     }
     return ok;
 }
@@ -753,22 +792,30 @@ static LONG WINAPI hook_HidP_GetValueCaps(int type, PVOID caps, PUSHORT len, PVO
         USHORT count = *len;
         bool spoofed_bt = false;
         for (USHORT i = 0; i < count; i++) {
-            /* Hide BT DS4 marker (0xFF04, ReportID=0x06, Count=0x34, Usage=0x27) so libScePad won't reject it */
+            /* DS4: Hide BT marker (0xFF04, ReportID=0x06, Count=0x34, Usage=0x27) so libScePad won't reject it */
             if (vc[i].UsagePage == 0xFF04 && vc[i].ReportID == 0x06 &&
                 vc[i].ReportCount == 0x34 && vc[i].Usage == 0x27) {
                 vc[i].UsagePage = 0xFF00;
                 spoofed_bt = true;
             }
-            /* Remap BT 0xA3 (0xFF04, Usage=0x25) -> USB 0xA3 (0xFF80, Usage=0x43) */
+            /* DS4: Remap BT 0xA3 (0xFF04, Usage=0x25) -> USB 0xA3 (0xFF80, Usage=0x43) */
             if (vc[i].UsagePage == 0xFF04 && vc[i].ReportID == 0xA3 &&
                 vc[i].ReportCount == 0x30) {
                 vc[i].UsagePage = 0xFF80;
                 vc[i].Usage = 0x43;
                 spoofed_bt = true;
             }
+            /* DualSense: BT exposes 0xFF80 for Feature 0x20 (firmware) and 0x05 (calib);
+             * libScePad.dll expects UsagePage=0xFF00 (USB descriptor). */
+            if (vc[i].UsagePage == 0xFF80 &&
+                ((vc[i].ReportID == 0x20 && vc[i].ReportCount == 0x3F && vc[i].Usage == 0x26) ||
+                 (vc[i].ReportID == 0x05 && vc[i].ReportCount == 0x28))) {
+                vc[i].UsagePage = 0xFF00;
+                spoofed_bt = true;
+            }
         }
         if (spoofed_bt) {
-            ds4_log("Spoofed HidP_GetValueCaps(Feature): remapped BT DS4 caps -> USB mode (n=%u)", count);
+            ds4_log("Spoofed HidP_GetValueCaps(Feature): remapped BT caps -> USB mode (n=%u)", count);
         }
     }
     return st;
@@ -777,12 +824,18 @@ static LONG WINAPI hook_HidP_GetValueCaps(int type, PVOID caps, PUSHORT len, PVO
 static LONG WINAPI hook_HidP_GetCaps(PVOID preparsed, PDS4_HIDP_CAPS caps) {
     LONG st = orig_HidP_GetCaps(preparsed, caps);
     if (st == DS4_HIDP_STATUS_SUCCESS && caps) {
-        /* BT DS4 exposes UsagePage=0x01, Usage=0x05 and oversized 547-byte reports. */
         if (caps->UsagePage == 0x01 && caps->Usage == 0x05 && caps->InputReportByteLength > DS4_USB_INPUT_LEN) {
-            ds4_log("Spoofed HidP_GetCaps: (%u/%u/%u) -> (64/32/64)",
-                    caps->InputReportByteLength, caps->OutputReportByteLength, caps->FeatureReportByteLength);
+            static int s_caps_logs = 0;
+            USHORT target_out = (caps->InputReportByteLength == DS4_BT_INPUT_FULL_LEN)
+                ? DS5_USB_OUTPUT_LEN   /* DualSense BT: In=78 Out=547 Feat=547 -> USB 64/48/64 */
+                : DS4_USB_OUTPUT_LEN;  /* DS4 BT:       In=547 Out=547 Feat=64 -> USB 64/32/64 */
+            if (s_caps_logs < 6) {
+                ds4_log("Spoofed HidP_GetCaps: (%u/%u/%u) -> (64/%u/64)",
+                        caps->InputReportByteLength, caps->OutputReportByteLength, caps->FeatureReportByteLength, target_out);
+                s_caps_logs++;
+            }
             caps->InputReportByteLength = DS4_USB_INPUT_LEN;
-            caps->OutputReportByteLength = DS4_USB_OUTPUT_LEN;
+            caps->OutputReportByteLength = target_out;
             caps->FeatureReportByteLength = DS4_USB_FEATURE_LEN;
         }
     }
@@ -797,6 +850,14 @@ static BOOLEAN WINAPI hook_HidD_GetFeature(HANDLE h, PVOID buf, ULONG len) {
 
     uint8_t *b = (uint8_t *)buf;
     uint8_t id = b[0];
+
+    /* DualSense uses native Feature 0x05 (calib), 0x09 (MAC), and 0x20 (firmware) over BT. */
+    if (dev->is_dualsense) {
+        BOOLEAN ok = orig_HidD_GetFeature(h, buf, len);
+        ds4_log("DS5 HidD_GetFeature id=0x%02X len=%lu ok=%d err=%lu h=%p",
+                id, len, ok ? 1 : 0, ok ? 0 : GetLastError(), h);
+        return ok;
+    }
 
     /* USB 0xA3 (firmware/date info, 49B): try native 0xA3 first, fall back to BT 0x06 (53B) */
     if (id == 0xA3) {
@@ -918,7 +979,12 @@ static BOOLEAN WINAPI hook_HidD_SetOutputReport(HANDLE h, PVOID buf, ULONG len) 
         return orig_HidD_SetOutputReport(h, buf, len);
     }
     const uint8_t *b = (const uint8_t *)buf;
-    if (b[0] == DS4_REPORT_USB_OUTPUT && len >= 11) {
+    if (dev->is_dualsense && b[0] == DS5_REPORT_USB_OUTPUT && len >= 2) {
+        uint8_t bt_out[DS4_BT_OUTPUT_LEN];
+        if (ds5_usb_output_to_bt(b, len, dev->ds5_out_seq++, bt_out)) {
+            return send_bt_output_report(dev, bt_out) ? TRUE : FALSE;
+        }
+    } else if (!dev->is_dualsense && b[0] == DS4_REPORT_USB_OUTPUT && len >= 11) {
         uint8_t bt_out[DS4_BT_OUTPUT_LEN];
         if (ds4_usb_output_to_bt(b, len, bt_out)) {
             return send_bt_output_report(dev, bt_out) ? TRUE : FALSE;
@@ -992,18 +1058,22 @@ static BOOL WINAPI hook_WriteFile(HANDLE h, LPCVOID buf, DWORD len, LPDWORD writ
     }
 
     const uint8_t *b = (const uint8_t *)buf;
-    if (b[0] == DS4_REPORT_USB_OUTPUT && len >= 11) {
-        uint8_t bt_out[DS4_BT_OUTPUT_LEN];
-        if (ds4_usb_output_to_bt(b, len, bt_out)) {
-            bool ok = send_bt_output_report(dev, bt_out);
-            if (written) *written = ok ? len : 0;
-            if (ov) {
-                ov->Internal = ok ? 0 : 0xC0000001;
-                ov->InternalHigh = ok ? len : 0;
-                if (ov->hEvent) SetEvent(ov->hEvent);
-            }
-            return ok ? TRUE : FALSE;
+    bool handled = false;
+    uint8_t bt_out[DS4_BT_OUTPUT_LEN];
+    if (dev->is_dualsense && b[0] == DS5_REPORT_USB_OUTPUT && len >= 2) {
+        handled = ds5_usb_output_to_bt(b, len, dev->ds5_out_seq++, bt_out);
+    } else if (!dev->is_dualsense && b[0] == DS4_REPORT_USB_OUTPUT && len >= 11) {
+        handled = ds4_usb_output_to_bt(b, len, bt_out);
+    }
+    if (handled) {
+        bool ok = send_bt_output_report(dev, bt_out);
+        if (written) *written = ok ? len : 0;
+        if (ov) {
+            ov->Internal = ok ? 0 : 0xC0000001;
+            ov->InternalHigh = ok ? len : 0;
+            if (ov->hEvent) SetEvent(ov->hEvent);
         }
+        return ok ? TRUE : FALSE;
     }
     return orig_WriteFile(h, buf, len, written, ov);
 }
