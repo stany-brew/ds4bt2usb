@@ -5,7 +5,7 @@
 *[English documentation](README.md)*
 
 Проверено на **Sifu** (`libScePad.dll` + `winmm.dll`): лайтбар, стики, кнопки, вибрация и калибровка работают напрямую по Bluetooth.
-Проверено на **Transistor** (`xinput1_4.dll` + `XInputBridge=1`): игра без рабочей нативной поддержки DS4, см. [XInput-мост](#xinput-мост-на-примере-transistor).
+Проверено на **Transistor** (`xinput1_4.dll` + `XInputBridge=1`) с DualShock 4 и DualSense по Bluetooth: игра без рабочей нативной поддержки DS4, см. [XInput-мост](#xinput-мост-на-примере-transistor).
 
 ## Что делает внутри
 1. Прозрачно проксирует все экспорты оригинальной системной DLL из `C:\Windows\System32\` (по именам и точным ординалам, включая `NONAME`-ординалы `xinput1_3.dll` / `xinput1_4.dll`).

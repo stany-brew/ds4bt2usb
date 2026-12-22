@@ -6,7 +6,7 @@
 
 Tested live on **Sifu** (`libScePad.dll` + `winmm.dll`): lightbar, analog sticks, buttons, rumble, and IMU calibration work directly over Bluetooth as if the controller were plugged in via USB.
 
-Tested live on **Transistor** (`xinput1_4.dll` + `XInputBridge=1`), a game with no working native DS4 support: see [XInput Bridge](#xinput-bridge-transistor-example).
+Tested live on **Transistor** (`xinput1_4.dll` + `XInputBridge=1`) with both DualShock 4 and DualSense over Bluetooth, a game with no working native DS4 support: see [XInput Bridge](#xinput-bridge-transistor-example).
 
 ---
 
