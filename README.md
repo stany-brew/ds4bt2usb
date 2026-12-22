@@ -1,6 +1,6 @@
 # ds4bt2usb
 
-**Drop-in Windows x64 proxy DLLs that let PC games with native wired DualShock 4 (USB) support use a DualShock 4 over Bluetooth — with zero background apps, no virtual drivers, and no Steam Input.**
+**Drop-in Windows x64 proxy DLLs that let PC games with native wired DualShock 4 or DualSense (USB) support use the same controller over Bluetooth — with zero background apps, no virtual drivers, and no Steam Input.**
 
 *[Русская документация](README.ru.md)*
 
@@ -59,7 +59,7 @@ Choose **one** DLL that the target game imports (and that does **not** already e
 
 1. Grab **one** matching proxy DLL and `ds4bt2usb.ini` from `dist\` (or from a release archive).
 2. Copy both files into the folder containing the **actual game binary** — for Unreal Engine games this is usually `<Game>\Binaries\Win64\`, not the root launcher folder.
-3. Pair and connect your DualShock 4 via Bluetooth, then launch the game.
+3. Pair and connect your DualShock 4 or DualSense via Bluetooth, then launch the game.
 4. With `SetInitialLed=1`, the lightbar flashes cyan (`30, 180, 255`) when the proxy attaches to the controller, then switches to whatever color the game sets.
 5. Check `ds4bt2usb.log` next to the `.exe` if anything goes wrong (`EnableLog=1`).
 
@@ -71,7 +71,7 @@ Choose **one** DLL that the target game imports (and that does **not** already e
 | :--- | :---: | :--- |
 | `EnableLog` | `1` | Write diagnostic log to `ds4bt2usb.log` next to the game `.exe`. |
 | `SpoofDevicePath` | `1` | Mask BT device path, registry enumerator, and `HidP_GetValueCaps` markers as USB. |
-| `ForcePid` | `0` | `0` keeps the real PID; set `1476` (`0x05C4`) for older games that only recognize DS4 v1, or `2508` (`0x09CC`) for v2. |
+| `ForcePid` | `0` | DS4 only. `0` keeps the real PID; set `1476` (`0x05C4`) for older games that only recognize DS4 v1, or `2508` (`0x09CC`) for v2. |
 | `ForceVersion` | `256` | Replace `0x0000` BT `VersionNumber` with `0x0100` BCD (required by `libScePad.dll`). |
 | `SetInitialLed` | `1` | Set initial lightbar RGB on attach as a visual confirmation. |
 | `LedR` / `LedG` / `LedB` | `30` / `180` / `255` | Initial lightbar color (`0–255`). |
@@ -85,7 +85,7 @@ Choose **one** DLL that the target game imports (and that does **not** already e
 
 The default mode targets games that read the DualShock 4 themselves through HID / `libScePad.dll`. Games that only see controllers through XInput or SDL2 cannot be fixed that way: the log is there, the hooks are in place, but no controller shows up.
 
-For those, `xinput1_4.dll` and `xinput1_3.dll` include a bridge (`XInputBridge=1`, off by default). It reads the DS4 over HID and presents it to the game as XInput controller #1, with no drivers or background apps:
+For those, `xinput1_4.dll` and `xinput1_3.dll` include a bridge (`XInputBridge=1`, off by default). It reads the DS4 (or a DualSense over Bluetooth) over HID and presents it to the game as XInput controller #1, with no drivers or background apps:
 
 - works in both full (`0x11`) and short (`0x01`) Bluetooth report modes;
 - supports sticks, triggers, buttons (including PS), rumble, and hot-plugging;
@@ -154,7 +154,7 @@ A `CMakeLists.txt` is also included. To generate proxy stubs for additional syst
 
 ```text
 ds4bt2usb/
-├── ds4_protocol.h / .c   # Pure C DS4 Bluetooth <-> USB report & CRC-32 translator
+├── ds4_protocol.h / .c   # Pure C DS4 / DualSense Bluetooth <-> USB report & CRC-32 translator
 ├── ds4_proxy.h           # Shared proxy/config interface
 ├── dllmain.c             # DllMain entry point, INI config loader, logger
 ├── hooks.c               # IAT patcher, DLL load notifier, HID/SetupAPI/File I/O hooks
@@ -173,9 +173,20 @@ ds4bt2usb/
 
 ## DualSense (PS5) Support
 
-**Not supported yet.** Currently `ds4bt2usb` only handles **DualShock 4** (`VID 0x054C`, `PID 0x05C4` / `0x09CC`).
+**If a game works with a wired DualSense, this build lets you connect it over Bluetooth.** DualSense (`PID 0x0CE6`) and DualSense Edge (`PID 0x0DF2`) are supported. No extra configuration is needed: install the DLL the same way as for a DualShock 4 and the controller is detected automatically.
 
-DualSense (`0x0CE6`) and DualSense Edge (`0x0DF2`) use a different Bluetooth/USB HID protocol (report ID `0x31` on BT vs `0x01`/`0x02` on USB, different byte layouts, firmware report `0x20`, and adaptive trigger payloads). Adding DualSense translation via the same proxy-DLL approach is technically possible and may be added in a future version (note: USB voice-coil audio haptics are not available over Bluetooth, only standard rumble, lightbar, adaptive triggers, touchpad, and IMU).
+What the proxy does for DualSense:
+
+- masks the Bluetooth connection as USB so the game does not reject the controller;
+- translates input BT `0x31` (78 B) → USB `0x01` (64 B): sticks, triggers, buttons, touchpad, IMU;
+- translates output USB `0x02` (48 B) → BT `0x31` (78 B with CRC-32): rumble, lightbar, adaptive triggers;
+- enables classic rumble mode on its own, without which the DualSense does not rumble over Bluetooth.
+
+Limitations:
+
+- **Voice-coil haptics, the speaker, and the microphone do not work**: over USB they are a separate audio device that does not exist over Bluetooth. Standard rumble remains.
+- If a game does not support DualSense even over a cable, the proxy will not add that support. If such a game understands XInput, try the [XInput bridge](#xinput-bridge-transistor-example): it provides sticks, triggers, buttons, and rumble, but not adaptive triggers, touchpad, or IMU. For DualSense the bridge works over Bluetooth only.
+- `ForcePid` has no effect on DualSense.
 
 ---
 
