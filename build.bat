@@ -44,8 +44,20 @@ for %%P in (winmm version dinput8 dsound winhttp xinput1_3 xinput1_4) do (
 
 copy /Y "ds4bt2usb.ini" "dist\ds4bt2usb.ini" >nul
 
-echo [Build] test_protocol.exe...
+echo [Build] ds4bt2usb-setup.exe...
+gcc -O2 -Wall -Wextra -o "dist\ds4bt2usb-setup.exe" setup.c game_detect.c -lshell32 -ladvapi32 -luser32
+if errorlevel 1 (
+    echo FAILED: ds4bt2usb-setup.exe
+    exit /b 1
+)
+
+echo [Build] test_protocol.exe, test_detect.exe...
 gcc -O2 -Wall -Wextra -o test_protocol.exe test_protocol.c ds4_protocol.c
+if errorlevel 1 (
+    echo TEST BUILD FAILED
+    exit /b 1
+)
+gcc -O2 -Wall -Wextra -o test_detect.exe test_detect.c game_detect.c
 if errorlevel 1 (
     echo TEST BUILD FAILED
     exit /b 1
@@ -58,5 +70,12 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo DONE: All 7 proxy DLLs and ds4bt2usb.ini are in dist\
+echo [Test] Running test_detect.exe...
+test_detect.exe dist
+if errorlevel 1 (
+    echo TESTS FAILED
+    exit /b 1
+)
+
+echo DONE: All 7 proxy DLLs, ds4bt2usb-setup.exe and ds4bt2usb.ini are in dist\
 exit /b 0

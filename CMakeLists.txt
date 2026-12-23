@@ -25,3 +25,14 @@ add_executable(test_protocol
     test_protocol.c
     ds4_protocol.c
 )
+
+add_executable(ds4bt2usb-setup
+    setup.c
+    game_detect.c
+)
+target_link_libraries(ds4bt2usb-setup PRIVATE shell32 advapi32 user32)
+
+add_executable(test_detect
+    test_detect.c
+    game_detect.c
+)

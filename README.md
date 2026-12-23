@@ -55,7 +55,33 @@ Choose **one** DLL that the target game imports (and that does **not** already e
 
 ---
 
-## Installation
+## Automatic Installation (`ds4bt2usb-setup.exe`)
+
+`ds4bt2usb-setup.exe` finds installed Steam, Epic, and GOG games, works out which proxy DLL each one loads, and copies it into the right folder. Unpack the whole archive into one folder and run it: it prints a list and waits for commands. The same commands work from the command line.
+
+| Command | What it does |
+| :--- | :--- |
+| `3` or `install 3` | Install the suggested DLL into game 3 |
+| `test 3` | Start the game and watch the log until pad input shows up |
+| `status` | Show how all installed DLLs are doing |
+| `next 3` | Replace the DLL with the next suitable one |
+| `bridge 3` | Switch to the [XInput bridge](#xinput-bridge-transistor-example) |
+| `uninstall 3` | Remove our DLL, INI, and log |
+| `install-all` | Install into every game with native PlayStation pad support |
+
+Instead of a number you can give part of the name, a game folder, or an `.exe` (`install "D:\Games\Sifu"`): that is how to add games from other stores.
+
+How it decides: it reads the import tables of the game `.exe` and its DLLs, looks for `libScePad`, HID, and XInput use, and checks that our DLL exports everything the game needs. Nothing is executed during the scan. This is a good guess, not a guarantee, which is what `test` and `next` are for.
+
+What it does not do:
+
+- it never overwrites a DLL that belongs to the game or another mod;
+- it skips games where it finds an anti-cheat (EAC, BattlEye, EA Javelin, and others) and has no switch to override that. VAC leaves no files, so it is recognized only for a list of popular games;
+- it skips 32-bit games, since the DLLs are 64-bit only.
+
+---
+
+## Manual Installation
 
 1. Grab **one** matching proxy DLL and `ds4bt2usb.ini` from `dist\` (or from a release archive).
 2. Copy both files into the folder containing the **actual game binary** — for Unreal Engine games this is usually `<Game>\Binaries\Win64\`, not the root launcher folder.
@@ -144,7 +170,7 @@ Run `build.bat` inside the repository root:
 build.bat
 ```
 
-This builds all 7 proxy DLLs into `dist\`, copies `ds4bt2usb.ini` into `dist\`, compiles `test_protocol.exe`, and runs the protocol unit tests (`CRC-32`, input/output translation, and gyro calibration reordering).
+This builds all 7 proxy DLLs and `ds4bt2usb-setup.exe` into `dist\`, copies `ds4bt2usb.ini` there, and runs the unit tests: `test_protocol.exe` (`CRC-32`, input/output translation, gyro calibration reordering) and `test_detect.exe` (game detection).
 
 A `CMakeLists.txt` is also included. To generate proxy stubs for additional system DLLs, use `gen_proxies.ps1`.
 
@@ -159,9 +185,12 @@ ds4bt2usb/
 ├── dllmain.c             # DllMain entry point, INI config loader, logger
 ├── hooks.c               # IAT patcher, DLL load notifier, HID/SetupAPI/File I/O hooks
 ├── xinput_bridge.c       # DS4 -> XInput bridge (xinput1_3 / xinput1_4 only)
+├── setup.c               # ds4bt2usb-setup: finds games, installs and checks the DLLs
+├── game_detect.h / .c    # PE parsing and the choice of a DLL (no Windows API)
 ├── proxies/              # Generated .def, _proxy.c, and x64 _stubs.S for all 7 DLLs
 ├── gen_proxies.ps1       # PowerShell generator for System32 proxy wrappers
 ├── test_protocol.c       # Unit tests for report translation & CRC-32
+├── test_detect.c         # Unit tests for game detection
 ├── build.bat             # One-click MinGW-w64 build & test script
 ├── CMakeLists.txt        # CMake build definition
 ├── ds4bt2usb.ini         # Default configuration file
