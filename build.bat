@@ -51,7 +51,14 @@ if errorlevel 1 (
     echo FAILED: setup.rc
     exit /b 1
 )
-gcc -O2 -s -Wall -Wextra -o "dist\ds4bt2usb-setup.exe" setup.c setup_gui.c game_detect.c "build\setup_rc.o" ^
+rem WinLibs gcc links its own default-manifest.o, which would end up in the .exe next to ours. An empty one
+rem found first through -B takes its place.
+gcc -c -x c nul -o "build\default-manifest.o"
+if errorlevel 1 (
+    echo FAILED: default-manifest.o
+    exit /b 1
+)
+gcc -Bbuild/ -O2 -s -Wall -Wextra -o "dist\ds4bt2usb-setup.exe" setup.c setup_gui.c game_detect.c "build\setup_rc.o" ^
     -lcomctl32 -lcomdlg32 -lshell32 -ladvapi32 -luser32 -lgdi32
 if errorlevel 1 (
     echo FAILED: ds4bt2usb-setup.exe
