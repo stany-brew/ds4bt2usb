@@ -59,7 +59,7 @@ typedef enum {
     GD_NATIVE,        /* talks to the pad itself: the translator is what it needs */
     GD_MAYBE,         /* reads HID, but whether it knows Sony pads is unclear */
     GD_BRIDGE,        /* XInput only: needs XInputBridge=1 */
-    GD_NO_PAD,        /* no sign of controller code we can help with */
+    GD_NO_PAD,        /* no sign of controller code; order still lists what the game would load */
     GD_NO_SLOT        /* needs us, but does not load any of our DLLs */
 } gd_verdict_t;
 

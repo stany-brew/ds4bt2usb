@@ -1,45 +1,29 @@
 /* ds4bt2usb-setup: finds installed games, works out which proxy DLL each one loads, installs it and
- * checks through ds4bt2usb.log whether it worked. Only copies files, never touches a running game. */
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+ * checks through ds4bt2usb.log whether it worked. Only copies files, never touches a running game.
+ * Without arguments it opens the window from setup_gui.c, with arguments it works as a command. */
+#include "setup.h"
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
-#include "game_detect.h"
 
-#define PATH_CCH    1024
 #define MAX_DEPTH   10
 #define MAX_FILES   200000
 #define MAX_CLOSURE 256
 #define INI_NAME    L"ds4bt2usb.ini"
 #define LOG_NAME    L"ds4bt2usb.log"
+#define CHOSEN_LIST L"ds4bt2usb-games.txt"     /* .exe files picked by hand, one UTF-8 path per line */
 /* Present in every proxy DLL we build: tells our files from the game's own ones. */
 #define OUR_MARKER  "ds4bt2usb %s proxy attached"
 
-static bool g_russian;
-#define T(en, ru) (g_russian ? L##ru : L##en)
-
-typedef struct {
-    WCHAR name[256];
-    WCHAR root[PATH_CCH];
-    WCHAR hint_exe[PATH_CCH];      /* launch executable from the store manifest, relative or empty */
-    DWORD steam_appid;
-    const WCHAR *store;
-
-    WCHAR exe[PATH_CCH];           /* full path, empty if no x64 game executable was found */
-    WCHAR dir[PATH_CCH];           /* folder of exe, with trailing backslash */
-    bool  only_x86;
-    const char *anticheat;
-    gd_facts_t  facts;
-    gd_result_t result;
-} game_t;
-
-static game_t *g_games;
-static int     g_game_count, g_game_cap;
+bool g_russian;
+bool g_access_denied;
+volatile bool g_stop_test;
+game_t *g_games;
+int     g_game_count;
+static int     g_game_cap;
+static WCHAR   g_self_dir[PATH_CCH];     /* folder of this program, with trailing backslash */
 static WCHAR   g_source_dir[PATH_CCH];   /* where our DLLs are, with trailing backslash */
 
 /* ---- Output and small helpers ---- */
@@ -52,6 +36,7 @@ static void out(const WCHAR *fmt, ...) {
     if (n < 0 || n > 4095) n = 4095;
     buf[n] = 0;
     n = (int)wcslen(buf);
+    if (gui_active()) { gui_print(buf); return; }
 
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD mode, done;
@@ -67,6 +52,7 @@ static void out(const WCHAR *fmt, ...) {
 /* Prints a line that the next output overwrites. Only for a real console. */
 static void progress(const WCHAR *text) {
     DWORD mode;
+    if (gui_active()) { gui_progress(text); return; }
     if (GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode)) out(L"\r%-70.70ls\r", text);
 }
 
@@ -158,7 +144,7 @@ static bool is_our_dll(const WCHAR *path) {
     return ours;
 }
 
-static int installed_proxy(const WCHAR *dir) {
+int installed_proxy(const WCHAR *dir) {
     for (int p = 0; p < PX_COUNT; p++) {
         WCHAR path[PATH_CCH];
         proxy_path(path, dir, p);
@@ -359,7 +345,21 @@ static void pick_exe(game_t *g, const files_t *fs) {
         int s = gd_exe_score(rel8, fs->items[i].size, is64, has_unity, hint[0] && _wcsicmp(hint, rel) == 0);
         if (s > best) { best = s; best64 = is64; wcscpy(g->exe, path); }
     }
-    if (best >= 0 && !best64) { g->only_x86 = true; }
+    if (best >= 0 && !best64) g->only_x86 = true;
+
+    /* The user's choice wins, unless it is only a launcher: an Unreal stub in front of the real
+     * -Win64-Shipping.exe, or a 32-bit file while the game itself is 64-bit. */
+    map_t m;
+    pe_file_t pe;
+    if (g->chosen_exe[0] && map_file(g->chosen_exe, &m)) {
+        bool ok = pe_open(&pe, m.data, m.size) && !pe.is_dll, is64 = ok && pe.runs_as_64;
+        unmap_file(&m);
+        bool stub = wcsstr(base_name(g->exe), L"-Shipping") && !wcsstr(base_name(g->chosen_exe), L"-Shipping");
+        if (ok && (best < 0 || !(stub || (best64 && !is64)))) {
+            wcscpy(g->exe, g->chosen_exe);
+            g->only_x86 = !is64;
+        }
+    }
     dir_of(g->exe, g->dir);
 }
 
@@ -439,7 +439,7 @@ static bool is_pad_library(const WCHAR *path) {
     return _wcsnicmp(b, L"libScePad", 9) == 0 || _wcsnicmp(b, L"SDL2", 4) == 0 || _wcsnicmp(b, L"SDL3", 4) == 0;
 }
 
-static void analyze(game_t *g, const WCHAR *forced_exe, const pe_file_t *ours) {
+static void analyze(game_t *g, const pe_file_t *ours) {
     files_t fs = { 0 };
     memset(&g->facts, 0, sizeof(g->facts));
     memset(&g->result, 0, sizeof(g->result));
@@ -447,18 +447,9 @@ static void analyze(game_t *g, const WCHAR *forced_exe, const pe_file_t *ours) {
     g->only_x86 = false;
     walk(&fs, g->root, 0);
     g->anticheat = fs.anticheat ? fs.anticheat : gd_anticheat_by_steam_appid(g->steam_appid);
+    if (!g->anticheat) g->anticheat = g->outer_anticheat;
 
-    if (forced_exe) {
-        map_t m;
-        pe_file_t pe;
-        if (map_file(forced_exe, &m)) {
-            if (pe_open(&pe, m.data, m.size)) { wcscpy(g->exe, forced_exe); g->only_x86 = !pe.runs_as_64; }
-            unmap_file(&m);
-        }
-        dir_of(g->exe, g->dir);
-    } else {
-        pick_exe(g, &fs);
-    }
+    pick_exe(g, &fs);
 
     WCHAR (*queue)[PATH_CCH] = g->exe[0] && !g->only_x86 && !g->anticheat
                              ? malloc(MAX_CLOSURE * sizeof(*queue)) : NULL;
@@ -499,8 +490,11 @@ static void analyze(game_t *g, const WCHAR *forced_exe, const pe_file_t *ours) {
 }
 
 /* ---- Commands ---- */
+bool is_refused(const game_t *g) { return !g->exe[0] || g->only_x86 || g->anticheat; }
+
+/* Worth suggesting without being asked. */
 static bool can_install(const game_t *g) {
-    return g->exe[0] && !g->only_x86 && !g->anticheat && g->result.count > 0;
+    return !is_refused(g) && g->result.count > 0 && g->result.verdict != GD_NO_PAD;
 }
 
 static int rank(const game_t *g) {
@@ -513,7 +507,7 @@ static int by_rank(const void *a, const void *b) {
     return ra != rb ? ra - rb : _wcsicmp(((const game_t *)a)->name, ((const game_t *)b)->name);
 }
 
-static const WCHAR *verdict_text(const game_t *g) {
+const WCHAR *verdict_text(const game_t *g) {
     static WCHAR buf[128];
     if (g->anticheat) {
         _snwprintf(buf, 127, T("skipped: anti-cheat (%hs)", "пропущена: античит (%hs)"), g->anticheat);
@@ -536,6 +530,8 @@ static const WCHAR *verdict_text(const game_t *g) {
     return L"";
 }
 
+static const WCHAR *store_name(const game_t *g) { return g->store ? g->store : T("added by hand", "добавлена вручную"); }
+
 static void print_games(void) {
     int shown = 0, rest = 0;
     out(L"\n");
@@ -543,7 +539,7 @@ static void print_games(void) {
         const game_t *g = &g_games[i];
         int px = g->dir[0] ? installed_proxy(g->dir) : -1;
         if (!can_install(g) && px < 0) { rest++; continue; }
-        out(L"%3d. %ls [%ls]\n", i + 1, g->name, g->store);
+        out(L"%3d. %ls [%ls]\n", i + 1, g->name, store_name(g));
         if (g->result.count) out(L"     %hs.dll%ls - %ls\n", gd_proxy_names[g->result.order[0]],
                                  g->result.bridge ? L" + XInputBridge=1" : L"", verdict_text(g));
         else out(L"     %ls\n", verdict_text(g));
@@ -556,7 +552,7 @@ static void print_games(void) {
         for (int i = 0; i < g_game_count; i++) {
             const game_t *g = &g_games[i];
             if (can_install(g) || (g->dir[0] && installed_proxy(g->dir) >= 0)) continue;
-            out(L"%3d. %ls [%ls] - %ls\n", i + 1, g->name, g->store, verdict_text(g));
+            out(L"%3d. %ls [%ls] - %ls\n", i + 1, g->name, store_name(g), verdict_text(g));
         }
     }
 }
@@ -565,14 +561,11 @@ static map_t     g_our_maps[PX_COUNT];
 static pe_file_t g_our_pe[PX_COUNT];
 
 static int load_our_proxies(void) {
-    WCHAR self[PATH_CCH], path[PATH_CCH];
+    WCHAR path[PATH_CCH];
     int found = 0;
-    DWORD n = GetModuleFileNameW(NULL, self, PATH_CCH);
-    if (!n || n >= PATH_CCH) return 0;
-    dir_of(self, self);
     for (int pass = 0; pass < 2 && !found; pass++) {
-        if (pass) join(g_source_dir, self, L"dist\\");
-        else wcscpy(g_source_dir, self);
+        if (pass) join(g_source_dir, g_self_dir, L"dist\\");
+        else wcscpy(g_source_dir, g_self_dir);
         for (int p = 0; p < PX_COUNT; p++) {
             proxy_path(path, g_source_dir, p);
             if (!is_file(path) || !is_our_dll(path) || !map_file(path, &g_our_maps[p])) continue;
@@ -583,18 +576,123 @@ static int load_our_proxies(void) {
     return found;
 }
 
-static void scan(void) {
+/* A path like Game\\Proj\\Binaries\\Win64 is only the bottom of a game: climb to Proj, so that the scan sees
+ * all of it. The anti-cheat often sits one level higher still, next to Proj. */
+static const char *climb_to_game(WCHAR *root) {
+    static const WCHAR *const inner[] = { L"Win64", L"WinGDK", L"Binaries", L"x64", L"x86_64", L"bin", L"bin64" };
+    bool climbed = false;
+    for (bool again = true; again;) {
+        again = false;
+        for (size_t i = 0; i < sizeof(inner) / sizeof(inner[0]) && !again; i++)
+            again = wcslen(root) > 3 && _wcsicmp(base_name(root), inner[i]) == 0;
+        if (!again) break;
+        climbed = true;
+        dir_of(root, root);
+        size_t n = wcslen(root);
+        if (n > 3) root[n - 1] = 0;
+    }
+    if (!climbed) return NULL;
+
+    WCHAR parent[PATH_CCH], path[PATH_CCH];
+    WIN32_FIND_DATAW fd;
+    const char *found = NULL;
+    dir_of(root, parent);
+    /* Unreal keeps libScePad in Game/Engine, so Game is the root there */
+    if (wcslen(parent) > 3 && join(path, parent, L"Engine\\Binaries") && is_dir(path)) {
+        wcscpy(root, parent);
+        root[wcslen(root) - 1] = 0;
+        return NULL;
+    }
+    if (!parent[0] || !join(path, parent, L"*")) return NULL;
+    HANDLE h = FindFirstFileW(path, &fd);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    do {
+        char u8[MAX_PATH * 3];
+        to_u8(fd.cFileName, u8, sizeof(u8));
+        found = gd_anticheat_by_name(u8);
+    } while (!found && FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
+}
+
+/* Finds the game a path belongs to or adds a new one. path is a full path to a folder or an .exe. */
+static game_t *game_for_path(const WCHAR *path) {
+    WCHAR root[PATH_CCH];
+    bool exe = is_file(path);
+    if (exe) dir_of(path, root); else wcscpy(root, path);
+    for (size_t n = wcslen(root); n > 3 && root[n - 1] == L'\\'; n--) root[n - 1] = 0;
+
+    /* Inside a known store game: keep its root, or an anti-cheat one level up would go unnoticed. */
+    game_t *g = NULL;
+    for (int i = 0; i < g_game_count && !g; i++) {
+        size_t n = wcslen(g_games[i].root);
+        if (g_games[i].store && _wcsnicmp(root, g_games[i].root, n) == 0 && (root[n] == 0 || root[n] == L'\\'))
+            g = &g_games[i];
+    }
+    if (!g) {
+        const char *outer = climb_to_game(root);
+        for (int i = 0; i < g_game_count && !g; i++) if (_wcsicmp(g_games[i].root, root) == 0) g = &g_games[i];
+        if (!g) g = add_game(NULL, NULL, root);
+        if (g && !g->store) g->outer_anticheat = outer;
+    }
+    if (g && exe) wcscpy(g->chosen_exe, path);
+    return g;
+}
+
+static void load_chosen(void) {
+    WCHAR list[PATH_CCH], path[PATH_CCH];
+    if (!join(list, g_self_dir, CHOSEN_LIST)) return;
+    char *text = read_text(list, 1024 * 1024);
+    if (!text) return;
+    for (char *line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+        from_u8(line, path, PATH_CCH);
+        if (path[0] && is_file(path)) game_for_path(path);
+    }
+    free(text);
+}
+
+static void remember_chosen(const WCHAR *path) {
+    WCHAR list[PATH_CCH], known[PATH_CCH];
+    char line[PATH_CCH * 3 + 2];
+    if (!join(list, g_self_dir, CHOSEN_LIST)) return;
+    char *text = read_text(list, 1024 * 1024);
+    bool found = false;
+    for (char *l = text ? strtok(text, "\r\n") : NULL; l && !found; l = strtok(NULL, "\r\n")) {
+        from_u8(l, known, PATH_CCH);
+        found = _wcsicmp(known, path) == 0;
+    }
+    free(text);
+    if (found) return;
+    HANDLE f = CreateFileW(list, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;      /* read-only folder: works, only not remembered */
+    DWORD done;
+    to_u8(path, line, PATH_CCH * 3);
+    strcat(line, "\r\n");
+    WriteFile(f, line, (DWORD)strlen(line), &done, NULL);
+    CloseHandle(f);
+}
+
+game_t *add_chosen_exe(const WCHAR *path) {
+    game_t *g = game_for_path(path);
+    if (!g) return NULL;
+    analyze(g, g_our_pe);
+    remember_chosen(path);
+    return g;
+}
+
+void scan(void) {
     g_game_count = 0;
     out(T("Looking for games (Steam, Epic, GOG)...\n", "Ищу игры (Steam, Epic, GOG)...\n"));
     find_steam();
     find_epic();
     find_gog();
+    load_chosen();
     for (int i = 0; i < g_game_count; i++) {
         WCHAR line[300];
         _snwprintf(line, 299, L"[%d/%d] %ls", i + 1, g_game_count, g_games[i].name);
         line[299] = 0;
         progress(line);
-        analyze(&g_games[i], NULL, g_our_pe);
+        analyze(&g_games[i], g_our_pe);
     }
     progress(L"");
     qsort(g_games, (size_t)g_game_count, sizeof(game_t), by_rank);
@@ -602,6 +700,7 @@ static void scan(void) {
 
 static void explain_error(const WCHAR *what, const WCHAR *path) {
     DWORD e = GetLastError();
+    g_access_denied = e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_USER_MAPPED_FILE;
     out(T("  Error %lu: %ls %ls\n", "  Ошибка %lu: %ls %ls\n"), e, what, path);
     if (e == ERROR_ACCESS_DENIED)
         out(T("  Run ds4bt2usb-setup as administrator, or close the game.\n",
@@ -623,8 +722,9 @@ static bool remove_our_dlls(const WCHAR *dir, int *removed) {
     return ok;
 }
 
-static bool install(const game_t *g, int px, bool bridge) {
+bool install(const game_t *g, int px, bool bridge) {
     WCHAR src[PATH_CCH], dst[PATH_CCH], ini[PATH_CCH], log[PATH_CCH];
+    g_access_denied = false;
     out(L"%ls: %hs.dll%ls\n", g->name, gd_proxy_names[px], bridge ? L" + XInputBridge=1" : L"");
     proxy_path(src, g_source_dir, px);
     proxy_path(dst, g->dir, px);
@@ -662,9 +762,10 @@ static bool install(const game_t *g, int px, bool bridge) {
     return true;
 }
 
-static void uninstall(const game_t *g) {
+void uninstall(const game_t *g) {
     static const WCHAR *const extra[] = { INI_NAME, LOG_NAME };
     int removed = 0;
+    g_access_denied = false;
     bool ok = remove_our_dlls(g->dir, &removed);
     if (!ok) return;
     if (!removed) { out(T("%ls: nothing to remove.\n", "%ls: удалять нечего.\n"), g->name); return; }
@@ -694,10 +795,31 @@ static log_state_t read_log(const game_t *g, bool *busy, bool *wired) {
     return s;
 }
 
-static int next_candidate(const game_t *g, int current) {
+int next_candidate(const game_t *g, int current) {
     for (int i = 0; i < g->result.count; i++)
         if (g->result.order[i] == current) return i + 1 < g->result.count ? g->result.order[i + 1] : -1;
     return g->result.count ? g->result.order[0] : -1;
+}
+
+int bridge_candidate(const game_t *g) {
+    int px = -1;
+    for (int p = PX_XINPUT1_4; p <= PX_XINPUT1_3; p++)
+        if (!g->facts.blocked[p] && g->facts.evidence[p] && (px < 0 || g->facts.evidence[p] > g->facts.evidence[px])) px = p;
+    return px;
+}
+
+const WCHAR *state_text(const game_t *g) {
+    static WCHAR buf[128];
+    int px = g->dir[0] ? installed_proxy(g->dir) : -1;
+    if (px < 0) return verdict_text(g);
+    bool busy, wired;
+    log_state_t s = read_log(g, &busy, &wired);
+    _snwprintf(buf, 127, T("%hs.dll installed: %ls", "установлена %hs.dll: %ls"), gd_proxy_names[px],
+               s == LOG_INPUT    ? T("works", "работает")
+             : s == LOG_PAD      ? T("pad opened, no input yet", "геймпад открыт, ввода ещё не было")
+             : s == LOG_ATTACHED ? T("loaded, pad not opened", "загрузилась, геймпад не открыт")
+                                 : T("not checked", "не проверена"));
+    return buf;
 }
 
 static void print_status(const game_t *g) {
@@ -721,20 +843,22 @@ static void print_status(const game_t *g) {
             out(T("  Check that the pad is connected over Bluetooth and DS4Windows / Steam Input are off.\n",
                   "  Проверь, что геймпад подключён по Bluetooth, а DS4Windows и Steam Input выключены.\n"));
             if (g->facts.xinput && !g->result.bridge)
-                out(T("  If they are, try the XInput bridge: bridge <game>\n",
-                      "  Если всё так, попробуй XInput-мост: bridge <игра>\n"));
+                out(gui_active() ? T("  If they are, press \"XInput bridge\".\n", "  Если всё так, нажми «XInput-мост».\n")
+                                 : T("  If they are, try the XInput bridge: bridge <game>\n",
+                                     "  Если всё так, попробуй XInput-мост: bridge <игра>\n"));
         }
     } else {
         out(T("no log: the game was not started yet or did not load the DLL.\n",
               "лога нет: игра ещё не запускалась или не загрузила DLL.\n"));
         if (next_candidate(g, px) >= 0)
-            out(T("  If it was started, try the next DLL: next <game>\n",
-                  "  Если запускалась, попробуй следующую DLL: next <игра>\n"));
+            out(gui_active() ? T("  If it was started, press \"Another DLL\".\n", "  Если запускалась, нажми «Другая DLL».\n")
+                             : T("  If it was started, try the next DLL: next <game>\n",
+                                 "  Если запускалась, попробуй следующую DLL: next <игра>\n"));
     }
 }
 
 /* Starts the game and watches the log until input shows up. */
-static void test_game(const game_t *g) {
+void test_game(const game_t *g) {
     if (installed_proxy(g->dir) < 0) { print_status(g); return; }
     WCHAR log[PATH_CCH], url[64];
     join(log, g->dir, LOG_NAME);
@@ -751,41 +875,8 @@ static void test_game(const game_t *g) {
     out(T("Waiting for the game, up to 2 minutes. Press buttons on the pad...\n",
           "Жду игру, до 2 минут. Понажимай кнопки на геймпаде...\n"));
     bool busy, wired;
-    for (int i = 0; i < 120 && read_log(g, &busy, &wired) != LOG_INPUT; i++) Sleep(1000);
+    for (int i = 0; i < 120 && !g_stop_test && read_log(g, &busy, &wired) != LOG_INPUT; i++) Sleep(1000);
     print_status(g);
-}
-
-/* A path like Game\\Proj\\Binaries\\Win64 is only the bottom of a game: climb to Proj, so that the scan sees
- * all of it. The anti-cheat often sits one level higher still, next to Proj. */
-static const char *climb_to_game(WCHAR *root) {
-    static const WCHAR *const inner[] = { L"Win64", L"WinGDK", L"Binaries", L"x64", L"x86_64", L"bin", L"bin64" };
-    bool climbed = false;
-    for (bool again = true; again;) {
-        again = false;
-        for (size_t i = 0; i < sizeof(inner) / sizeof(inner[0]) && !again; i++)
-            again = wcslen(root) > 3 && _wcsicmp(base_name(root), inner[i]) == 0;
-        if (!again) break;
-        climbed = true;
-        dir_of(root, root);
-        size_t n = wcslen(root);
-        if (n > 3) root[n - 1] = 0;
-    }
-    if (!climbed) return NULL;
-
-    WCHAR path[PATH_CCH];
-    WIN32_FIND_DATAW fd;
-    const char *found = NULL;
-    dir_of(root, path);
-    if (!path[0] || !join(path, path, L"*")) return NULL;
-    HANDLE h = FindFirstFileW(path, &fd);
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-    do {
-        char u8[MAX_PATH * 3];
-        to_u8(fd.cFileName, u8, sizeof(u8));
-        found = gd_anticheat_by_name(u8);
-    } while (!found && FindNextFileW(h, &fd));
-    FindClose(h);
-    return found;
 }
 
 /* A number from the list, part of a name, a game folder or an .exe. */
@@ -798,32 +889,15 @@ static game_t *select_game(const WCHAR *sel) {
         return NULL;
     }
     if (wcschr(sel, L'\\') || wcschr(sel, L'/')) {
-        WCHAR full[PATH_CCH], root[PATH_CCH];
+        WCHAR full[PATH_CCH];
         DWORD len = GetFullPathNameW(sel, PATH_CCH, full, NULL);
         if (!len || len >= PATH_CCH || (!is_file(full) && !is_dir(full))) {
             out(T("Not found: %ls\n", "Не найдено: %ls\n"), sel);
             return NULL;
         }
-        bool exe = is_file(full);
-        if (exe) dir_of(full, root); else wcscpy(root, full);
-        while (len = (DWORD)wcslen(root), len > 3 && root[len - 1] == L'\\') root[len - 1] = 0;
-
-        /* Inside a known game: keep its root, or an anti-cheat one level up would go unnoticed. */
-        game_t *g = NULL;
-        for (int i = 0; i < g_game_count && !g; i++) {
-            size_t rl = wcslen(g_games[i].root);
-            if (_wcsnicmp(root, g_games[i].root, rl) == 0 && (root[rl] == 0 || root[rl] == L'\\')) g = &g_games[i];
-        }
-        if (g && !exe) return g;
-        const char *anticheat = NULL;
-        if (!g) {
-            anticheat = climb_to_game(root);
-            g = add_game(T("folder", "папка"), NULL, root);
-        }
-        if (g) {
-            analyze(g, exe ? full : NULL, g_our_pe);
-            if (!g->anticheat) g->anticheat = anticheat;
-        }
+        if (is_file(full)) return add_chosen_exe(full);
+        game_t *g = game_for_path(full);
+        if (g) analyze(g, g_our_pe);
         return g;
     }
     game_t *hit = NULL;
@@ -844,7 +918,8 @@ static game_t *select_game(const WCHAR *sel) {
 }
 
 static void help(void) {
-    out(T("\nCommands (<game> = number, part of the name, folder or .exe):\n"
+    out(T("\nds4bt2usb-setup without arguments opens the window.\n"
+          "Commands (<game> = number, part of the name, folder or .exe):\n"
           "  <number>          install the suggested DLL\n"
           "  install <game> [dll]   same, or a specific DLL, e.g. install 3 version\n"
           "  test <game>       start the game and check that the pad works\n"
@@ -853,9 +928,9 @@ static void help(void) {
           "  bridge <game>     switch to the XInput bridge\n"
           "  uninstall <game>  remove our files\n"
           "  install-all       install into every game with native PlayStation pad support\n"
-          "  scan              scan again\n"
-          "  quit\n",
-          "\nКоманды (<игра> = номер, часть названия, папка или .exe):\n"
+          "  scan              list the games\n",
+          "\nds4bt2usb-setup без аргументов открывает окно.\n"
+          "Команды (<игра> = номер, часть названия, папка или .exe):\n"
           "  <номер>           установить предложенную DLL\n"
           "  install <игра> [dll]   то же или конкретная DLL, например: install 3 version\n"
           "  test <игра>       запустить игру и проверить, работает ли геймпад\n"
@@ -864,8 +939,7 @@ static void help(void) {
           "  bridge <игра>     переключить на XInput-мост\n"
           "  uninstall <игра>  удалить наши файлы\n"
           "  install-all       установить во все игры со своей поддержкой геймпадов PlayStation\n"
-          "  scan              искать заново\n"
-          "  quit              выход\n"));
+          "  scan              показать список игр\n"));
 }
 
 /* Returns the process exit code: 0 = done. */
@@ -902,7 +976,7 @@ static int run_command(const WCHAR *verb, const WCHAR *arg, const WCHAR *extra) 
     if (!g) return 1;
     if (!_wcsicmp(verb, L"uninstall")) { if (g->dir[0]) uninstall(g); return 0; }
     if (!_wcsicmp(verb, L"status"))    { print_status(g); return 0; }
-    if (g->anticheat || !g->exe[0] || g->only_x86) {
+    if (is_refused(g)) {
         out(L"%ls: %ls\n", g->name, verdict_text(g));
         return 1;
     }
@@ -923,9 +997,8 @@ static int run_command(const WCHAR *verb, const WCHAR *arg, const WCHAR *extra) 
         bridge = bridge && (px == PX_XINPUT1_4 || px == PX_XINPUT1_3);
     } else if (!_wcsicmp(verb, L"bridge")) {
         bridge = true;
-        for (int p = PX_XINPUT1_4; p <= PX_XINPUT1_3; p++)
-            if (!g->facts.blocked[p] && (px < 0 || g->facts.evidence[p] > g->facts.evidence[px])) px = p;
-        if (px < 0 || !g->facts.evidence[px]) {
+        px = bridge_candidate(g);
+        if (px < 0) {
             out(T("%ls does not use xinput1_4 / xinput1_3, the bridge will not help.\n",
                   "%ls не использует xinput1_4 / xinput1_3, мост не поможет.\n"), g->name);
             return 1;
@@ -934,56 +1007,13 @@ static int run_command(const WCHAR *verb, const WCHAR *arg, const WCHAR *extra) 
         px = next_candidate(g, installed_proxy(g->dir));
         if (px < 0) { out(T("%ls: no more suitable DLLs.\n", "%ls: других подходящих DLL нет.\n"), g->name); return 1; }
     } else {
-        if (!can_install(g)) { out(L"%ls: %ls\n", g->name, verdict_text(g)); return 1; }
+        if (!g->result.count) { out(L"%ls: %ls\n", g->name, verdict_text(g)); return 1; }
+        if (!can_install(g)) out(T("  Warning: %ls\n", "  Внимание: %ls\n"), verdict_text(g));
         px = g->result.order[0];
     }
     if (!install(g, px, bridge)) return 1;
     out(T("  Check it with: test <game>\n", "  Проверить: test <игра>\n"));
     return 0;
-}
-
-static bool read_line(WCHAR *buf, DWORD cch) {
-    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD mode, got = 0;
-    if (GetConsoleMode(h, &mode)) {
-        if (!ReadConsoleW(h, buf, cch - 1, &got, NULL) || !got) return false;
-        buf[got] = 0;
-    } else {
-        char line[2048], c;
-        DWORD n = 0;
-        while (ReadFile(h, &c, 1, &got, NULL) && got && c != '\n') if (n < sizeof(line) - 1) line[n++] = c;
-        if (!n && !got) return false;
-        line[n] = 0;
-        from_u8(line, buf, (int)cch);
-    }
-    buf[wcscspn(buf, L"\r\n")] = 0;
-    return true;
-}
-
-static void interactive(void) {
-    WCHAR line[PATH_CCH];
-    print_games();
-    help();
-    for (;;) {
-        out(L"\n> ");
-        if (!read_line(line, PATH_CCH)) return;
-        const WCHAR *verb = L"", *arg = L"", *extra = L"";
-        int argc = 0;
-        WCHAR *p = line + wcsspn(line, L" \t");
-        if (!*p) continue;
-        LPWSTR *argv = CommandLineToArgvW(p, &argc);
-        if (!argv) continue;
-        if (argc > 0) verb = argv[0];
-        if (argc > 1) arg = argv[1];
-        if (argc > 2) extra = argv[2];
-        bool quit = !_wcsicmp(verb, L"quit") || !_wcsicmp(verb, L"q") || !_wcsicmp(verb, L"exit");
-        if (!quit) {
-            if (!_wcsicmp(verb, L"scan")) scan();
-            run_command(verb, arg, extra);
-        }
-        LocalFree(argv);
-        if (quit) return;
-    }
 }
 
 int main(void) {
@@ -998,10 +1028,14 @@ int main(void) {
         help();
         return 0;
     }
-    if (!load_our_proxies())
+    DWORD n = GetModuleFileNameW(NULL, g_self_dir, PATH_CCH);
+    if (!n || n >= PATH_CCH) return 1;
+    dir_of(g_self_dir, g_self_dir);
+    int proxies = load_our_proxies();
+    if (argc < 2) return gui_main(proxies > 0);
+    if (!proxies)
         out(T("No ds4bt2usb DLLs next to ds4bt2usb-setup.exe: unpack the whole archive into one folder.\n",
               "Рядом с ds4bt2usb-setup.exe нет DLL от ds4bt2usb: распакуй весь архив в одну папку.\n"));
     scan();
-    if (argc < 2) { interactive(); return 0; }
     return run_command(argv[1], argc > 2 ? argv[2] : L"", argc > 3 ? argv[3] : L"");
 }

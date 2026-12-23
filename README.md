@@ -57,21 +57,17 @@ Choose **one** DLL that the target game imports (and that does **not** already e
 
 ## Automatic Installation (`ds4bt2usb-setup.exe`)
 
-`ds4bt2usb-setup.exe` finds installed Steam, Epic, and GOG games, works out which proxy DLL each one loads, and copies it into the right folder. Unpack the whole archive into one folder and run it: it prints a list and waits for commands. The same commands work from the command line.
+Unpack the whole archive into one folder and run `ds4bt2usb-setup.exe`. It finds installed Steam, Epic, and GOG games, works out which proxy DLL each one loads, and offers to copy it into the right folder. Nothing is installed until you agree.
 
-| Command | What it does |
-| :--- | :--- |
-| `3` or `install 3` | Install the suggested DLL into game 3 |
-| `test 3` | Start the game and watch the log until pad input shows up |
-| `status` | Show how all installed DLLs are doing |
-| `next 3` | Replace the DLL with the next suitable one |
-| `bridge 3` | Switch to the [XInput bridge](#xinput-bridge-transistor-example) |
-| `uninstall 3` | Remove our DLL, INI, and log |
-| `install-all` | Install into every game with native PlayStation pad support |
+1. Select a game in the list and press **Install**. If the game is not in the list, press **Choose .exe...**: the program checks the file, suggests a DLL, and remembers the game for next time.
+2. Press **Test**: it starts the game and watches the log until pad input shows up.
+3. If the DLL did not load, press **Another DLL**. If it loaded but the game does not see the pad, try the **[XInput bridge](#xinput-bridge-transistor-example)**.
 
-Instead of a number you can give part of the name, a game folder, or an `.exe` (`install "D:\Games\Sifu"`): that is how to add games from other stores.
+**Remove** deletes our DLL, INI, and log from the game folder.
 
-How it decides: it reads the import tables of the game `.exe` and its DLLs, looks for `libScePad`, HID, and XInput use, and checks that our DLL exports everything the game needs. Nothing is executed during the scan. This is a good guess, not a guarantee, which is what `test` and `next` are for.
+The same works from the command line: `ds4bt2usb-setup scan`, `install "D:\Games\Sifu"`, `test Sifu`, `status`, `next Sifu`, `bridge Sifu`, `uninstall Sifu`, `install-all` (every game with native PlayStation pad support). `help` prints the list.
+
+How it decides: it reads the import tables of the game `.exe` and its DLLs, looks for `libScePad`, HID, and XInput use, and checks that our DLL exports everything the game needs. Nothing is executed during the scan. This is a good guess, not a guarantee, which is what **Test** and **Another DLL** are for.
 
 What it does not do:
 
@@ -185,7 +181,8 @@ ds4bt2usb/
 ├── dllmain.c             # DllMain entry point, INI config loader, logger
 ├── hooks.c               # IAT patcher, DLL load notifier, HID/SetupAPI/File I/O hooks
 ├── xinput_bridge.c       # DS4 -> XInput bridge (xinput1_3 / xinput1_4 only)
-├── setup.c               # ds4bt2usb-setup: finds games, installs and checks the DLLs
+├── setup.h / .c          # ds4bt2usb-setup: finds games, installs and checks the DLLs
+├── setup_gui.c           # Its window (setup.rc / setup.manifest: resources)
 ├── game_detect.h / .c    # PE parsing and the choice of a DLL (no Windows API)
 ├── proxies/              # Generated .def, _proxy.c, and x64 _stubs.S for all 7 DLLs
 ├── gen_proxies.ps1       # PowerShell generator for System32 proxy wrappers

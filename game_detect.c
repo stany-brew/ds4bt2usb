@@ -245,7 +245,7 @@ void gd_decide(const gd_facts_t *f, const char *exe_name, gd_result_t *out) {
     else if (f->scepad)      out->verdict = GD_NATIVE;
     else if (f->hid)         out->verdict = GD_MAYBE;
     else if (f->xinput)      out->verdict = GD_BRIDGE;
-    else { out->verdict = GD_NO_PAD; return; }
+    else                     out->verdict = GD_NO_PAD;    /* still list the DLLs: packed games hide their strings */
     out->bridge = out->verdict == GD_BRIDGE;
 
     if (tested_proxy >= 0) out->order[out->count++] = tested_proxy;
@@ -256,7 +256,7 @@ void gd_decide(const gd_facts_t *f, const char *exe_name, gd_result_t *out) {
             out->order[out->count++] = p;
         }
     }
-    if (!out->count) out->verdict = GD_NO_SLOT;
+    if (!out->count && out->verdict != GD_NO_PAD) out->verdict = GD_NO_SLOT;
 }
 
 int gd_exe_score(const char *rel, uint64_t size, bool is64, bool has_unity_player, bool is_launch_hint) {

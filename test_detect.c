@@ -60,7 +60,7 @@ static void test_decide(void) {
     gd_facts_t none = { .xinput910 = true };
     none.evidence[PX_VERSION] = EV_STATIC;
     gd_decide(&none, "Game.exe", &r);
-    CHECK(r.verdict == GD_NO_PAD && r.count == 0);
+    CHECK(r.verdict == GD_NO_PAD && !r.bridge && r.count == 1);
 }
 
 static void test_manifests(void) {

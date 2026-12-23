@@ -45,7 +45,14 @@ for %%P in (winmm version dinput8 dsound winhttp xinput1_3 xinput1_4) do (
 copy /Y "ds4bt2usb.ini" "dist\ds4bt2usb.ini" >nul
 
 echo [Build] ds4bt2usb-setup.exe...
-gcc -O2 -Wall -Wextra -o "dist\ds4bt2usb-setup.exe" setup.c game_detect.c -lshell32 -ladvapi32 -luser32
+if not exist "build" mkdir "build"
+windres setup.rc -O coff -o "build\setup_rc.o"
+if errorlevel 1 (
+    echo FAILED: setup.rc
+    exit /b 1
+)
+gcc -O2 -s -Wall -Wextra -o "dist\ds4bt2usb-setup.exe" setup.c setup_gui.c game_detect.c "build\setup_rc.o" ^
+    -lcomctl32 -lcomdlg32 -lshell32 -ladvapi32 -luser32 -lgdi32
 if errorlevel 1 (
     echo FAILED: ds4bt2usb-setup.exe
     exit /b 1

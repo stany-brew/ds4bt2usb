@@ -1,0 +1,55 @@
+#ifndef SETUP_H
+#define SETUP_H
+
+/* Shared by setup.c (search, analysis, install, command line) and setup_gui.c (window). */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include "game_detect.h"
+
+#define PATH_CCH 1024
+
+extern bool g_russian;
+#define T(en, ru) (g_russian ? L##ru : L##en)
+
+typedef struct {
+    WCHAR name[256];
+    WCHAR root[PATH_CCH];
+    WCHAR hint_exe[PATH_CCH];      /* launch executable from the store manifest, relative or empty */
+    WCHAR chosen_exe[PATH_CCH];    /* .exe picked by the user, full path or empty */
+    DWORD steam_appid;
+    const WCHAR *store;            /* NULL = added by hand */
+    const char *outer_anticheat;   /* found next to the game folder rather than in it */
+
+    WCHAR exe[PATH_CCH];           /* full path, empty if no game executable was found */
+    WCHAR dir[PATH_CCH];           /* folder of exe, with trailing backslash */
+    bool  only_x86;
+    const char *anticheat;
+    gd_facts_t  facts;
+    gd_result_t result;
+} game_t;
+
+extern game_t *g_games;
+extern int     g_game_count;
+extern bool    g_access_denied;        /* the last operation failed for lack of rights or a file in use */
+extern volatile bool g_stop_test;
+
+void scan(void);
+game_t *add_chosen_exe(const WCHAR *path);     /* analyses the game and remembers the choice */
+int  installed_proxy(const WCHAR *dir);        /* PX_* or -1 */
+bool install(const game_t *g, int px, bool bridge);
+void uninstall(const game_t *g);
+void test_game(const game_t *g);
+int  next_candidate(const game_t *g, int current);
+int  bridge_candidate(const game_t *g);
+bool is_refused(const game_t *g);              /* anti-cheat, 32-bit or no .exe */
+const WCHAR *verdict_text(const game_t *g);
+const WCHAR *state_text(const game_t *g);      /* short: how the installed DLL is doing */
+
+int  gui_main(bool have_proxies);
+bool gui_active(void);
+void gui_print(const WCHAR *text);
+void gui_progress(const WCHAR *text);
+
+#endif /* SETUP_H */

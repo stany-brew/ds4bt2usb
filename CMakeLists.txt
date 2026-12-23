@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ds4bt2usb C ASM)
+project(ds4bt2usb C ASM RC)
 
 set(CMAKE_C_STANDARD 11)
 
@@ -28,9 +28,11 @@ add_executable(test_protocol
 
 add_executable(ds4bt2usb-setup
     setup.c
+    setup_gui.c
     game_detect.c
+    setup.rc
 )
-target_link_libraries(ds4bt2usb-setup PRIVATE shell32 advapi32 user32)
+target_link_libraries(ds4bt2usb-setup PRIVATE comctl32 comdlg32 shell32 advapi32 user32 gdi32)
 
 add_executable(test_detect
     test_detect.c
