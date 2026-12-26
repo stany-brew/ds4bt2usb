@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Проверка стиков</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,.10); --wash: rgba(11,11,11,.05);
+  --raw: #f47230; --out: #257de0; --good: #0aac23; --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,.10); --wash: rgba(255,255,255,.07);
+    --raw: #e76624; --out: #338ced;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1080px; margin: 0 auto; padding: 32px 20px 64px; }
+h1 { font-size: 26px; line-height: 1.25; margin: 0 0 4px; }
+h2 { font-size: 18px; margin: 0 0 4px; }
+p { margin: 0 0 12px; }
+.sub { color: var(--ink2); }
+section { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-top: 20px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 7px 10px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--ink2); font-weight: 500; font-size: 13px; }
+th:first-child, td:first-child { text-align: left; }
+.events { max-height: 340px; overflow: auto; margin-top: 16px; }
+.events th { position: sticky; top: 0; background: var(--surface); }
+.events tbody tr { cursor: pointer; }
+.events tbody tr:hover { background: var(--wash); }
+.events tbody tr[aria-selected=true] { background: var(--wash); box-shadow: inset 3px 0 var(--out); }
+.events tbody tr:focus-visible { outline: 2px solid var(--out); outline-offset: -2px; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { fill: var(--ink2); font-size: 12px; font-variant-numeric: tabular-nums; }
+svg text.name { fill: var(--ink); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 10px 0; font-size: 13px; color: var(--ink2); }
+.legend i { display: inline-block; vertical-align: middle; margin-right: 7px; }
+.key { width: 18px; height: 0; border-top: 2px solid; }
+.dot { width: 9px; height: 9px; border-radius: 50%; }
+.plot { position: relative; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+  box-shadow: 0 2px 10px rgba(0,0,0,.14); padding: 6px 10px; font-size: 13px; white-space: nowrap; display: none; }
+.tip b { font-variant-numeric: tabular-nums; }
+.tip span { color: var(--ink2); }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="headline"></h1>
+  <p class="sub" id="meta"></p>
+
+  <section>
+    <h2>По осям</h2>
+    <p class="sub">Значения оси идут от 0 до 255, идеальный центр 128.</p>
+    <div class="scroll"><table id="axes"></table></div>
+  </section>
+
+  <section>
+    <h2>Вся запись до фильтра</h2>
+    <p class="sub">Полоса показывает размах сигнала, точки отмечают рывки (не больше 200 самых заметных). Нажмите на точку, чтобы увидеть рывок вблизи.</p>
+    <div class="legend" id="overviewLegend"></div>
+    <div class="plot" id="overview"></div>
+  </section>
+
+  <section id="eventSection">
+    <h2 id="eventTitle"></h2>
+    <p class="sub" id="eventNote"></p>
+    <div class="legend">
+      <span><i class="key" style="border-color:var(--raw)"></i>Сигнал геймпада</span>
+      <span><i class="key" style="border-color:var(--out)"></i>После фильтра</span>
+    </div>
+    <div class="plot" id="event"></div>
+    <div class="events"><table id="events"></table></div>
+  </section>
+
+  <section>
+    <h2>Настройки фильтра по этой записи</h2>
+    <div class="scroll"><table id="cfg"></table></div>
+  </section>
+</main>
+<script>
+const D = /*DATA*/;
+const AXES = ["Левый X", "Левый Y", "Правый X", "Правый Y"];
+const PHASES = ["Свободная запись", "Покой", "Вращение", "Броски"];
+const NS = "http://www.w3.org/2000/svg";
+const $ = id => document.getElementById(id);
+const num = (v, d = 0) => v.toLocaleString("ru-RU", { minimumFractionDigits: d, maximumFractionDigits: d });
+
+function el(tag, attrs, parent, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function row(parent, cells, tag = "td") {
+  const tr = document.createElement("tr");
+  for (const c of cells) { const td = document.createElement(tag); td.textContent = c; tr.appendChild(td); }
+  parent.appendChild(tr);
+  return tr;
+}
+function table(id, head) {
+  const t = $(id), h = document.createElement("thead"), b = document.createElement("tbody");
+  row(h, head, "th");
+  t.append(h, b);
+  return b;
+}
+function plural(n, one, few, many) {
+  const a = n % 100, b = n % 10;
+  return a > 10 && a < 20 ? many : b === 1 ? one : b > 1 && b < 5 ? few : many;
+}
+function tooltip(host) {
+  const t = document.createElement("div");
+  t.className = "tip";
+  host.appendChild(t);
+  return {
+    show(x, y, lines) {
+      t.replaceChildren(...lines.map(([value, label, color]) => {
+        const d = document.createElement("div");
+        if (color) { const k = document.createElement("i"); k.className = "key"; k.style.cssText = "display:inline-block;vertical-align:middle;margin-right:7px;border-color:" + color; d.appendChild(k); }
+        const b = document.createElement("b"); b.textContent = value;
+        const s = document.createElement("span"); s.textContent = " " + label;
+        d.append(b, s);
+        return d;
+      }));
+      t.style.display = "block";
+      t.style.left = Math.max(0, Math.min(x + 14, host.clientWidth - t.offsetWidth)) + "px";
+      t.style.top = Math.max(0, y - t.offsetHeight - 10) + "px";
+    },
+    hide() { t.style.display = "none"; }
+  };
+}
+
+const removed = D.axes.reduce((s, a) => s + a.removed, 0);
+$("headline").textContent = D.eventCount === 0
+  ? "Рывков в этой записи нет"
+  : `Найдено ${num(D.eventCount)} ${plural(D.eventCount, "рывок", "рывка", "рывков")}, фильтр убирает ${num(removed)}`;
+$("meta").textContent = `Отчёт от ${new Date(document.lastModified).toLocaleString("ru-RU", { dateStyle: "long", timeStyle: "short" })}. Записано ${num(D.seconds)} с, геймпад присылает данные каждые ${num(D.reportMs, 1)} мс.`;
+
+const axesBody = table("axes", ["Ось", "Центр в покое", "Рывки", "Из них в покое", "Убрано фильтром", "Самый длинный", "Наибольший"]);
+D.axes.forEach((a, i) => row(axesBody, [AXES[i],
+  a.restCount ? (a.restMax - a.restMin < 0.1 ? num(a.restMid, 1) : `${num(a.restMin, 1)} – ${num(a.restMax, 1)}`) : "нет данных",
+  num(a.events), num(a.eventsRest), num(a.removed),
+  a.events ? num(a.longestMs) + " мс" : "–", a.events ? num(a.largest) : "–"]));
+
+const cfgBody = table("cfg", ["Параметр", "Значение"]);
+row(cfgBody, ["Удержание подозрительного скачка", D.cfg.hold + " мс"]);
+row(cfgBody, ["Окно сглаживания", D.cfg.window ? D.cfg.window + " мс" : "выключено, рывков почти нет"]);
+if (D.cfg.window) row(cfgBody, ["Сила сглаживания", D.cfg.smooth + " мс"]);
+row(cfgBody, ["Задержка быстрых движений", "около " + num(D.cfg.lag, 1) + " мс"]);
+row(cfgBody, ["Порог скачка за один отчёт", num(D.cfg.base + D.cfg.slew * D.reportMs)]);
+row(cfgBody, ["Мёртвая зона", num(D.cfg.deadzone)]);
+row(cfgBody, ["Центр левого стика, X / Y", `${num(D.cfg.center[0], 1)} / ${num(D.cfg.center[1], 1)}`]);
+row(cfgBody, ["Центр правого стика, X / Y", `${num(D.cfg.center[2], 1)} / ${num(D.cfg.center[3], 1)}`]);
+
+/* ---- overview: one lane per axis ---- */
+const eventColor = e => e.removed ? "var(--good)" : "var(--critical)";
+const eventState = e => e.removed ? "убран" : "остался";
+(function overview() {
+  const W = 1040, L = 104, R = 10, lane = 84, gap = 18, top = 20, H = top + 4 * (lane + gap) + 14;
+  const host = $("overview"), svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Сигнал четырёх осей за всю запись" }, host);
+  const x = t => L + t / Math.max(D.seconds, 0.001) * (W - L - R);
+  const tip = tooltip(host);
+  D.phases.forEach((p, i) => {
+    if (i) el("line", { x1: x(p.at), x2: x(p.at), y1: top - 14, y2: H - 18, stroke: "var(--axis)" }, svg);
+    el("text", { x: x(p.at) + 4, y: 11 }, svg, PHASES[p.id]);
+  });
+  AXES.forEach((name, k) => {
+    const y0 = top + k * (lane + gap), y = v => y0 + (255 - v) / 255 * lane;
+    el("text", { x: 0, y: y(128) + 4, class: "name" }, svg, name);
+    for (const v of [0, 128, 255]) {
+      el("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--grid)" }, svg);
+      el("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }, svg, v);
+    }
+    /* at least 1.5px high, otherwise a resting stick is invisible */
+    let up = "", down = "";
+    D.overview.forEach((b, i) => {
+      const lo = y(b[1 + k * 2]), hi = y(b[2 + k * 2]), pad = Math.max(0, 1.5 - (lo - hi)) / 2;
+      up += `${i ? "L" : "M"}${x(b[0]).toFixed(1)} ${(hi - pad).toFixed(1)}`;
+      down = `L${x(b[0]).toFixed(1)} ${(lo + pad).toFixed(1)}` + down;
+    });
+    el("path", { d: up + down + "Z", fill: "var(--raw)", stroke: "var(--raw)", "stroke-width": .5, "stroke-linejoin": "round" }, svg);
+    D.events.forEach((e, i) => {
+      if (e.axis !== k) return;
+      const cx = x(e.at), cy = y(Math.max(0, Math.min(255, e.base + e.amp)));
+      const dot = el("circle", { cx, cy, r: 4.5, fill: eventColor(e), stroke: "var(--surface)", "stroke-width": 2 }, svg);
+      const hit = el("circle", { cx, cy, r: 12, fill: "transparent", style: "cursor:pointer" }, svg);
+      hit.addEventListener("pointerenter", () => {
+        dot.setAttribute("r", 6.5);
+        const s = host.clientWidth / W;
+        tip.show(cx * s, cy * s, [[num(e.ms, 0) + " мс", "длительность"], [num(Math.abs(e.amp)), "отклонение"], [eventState(e), "фильтром"]]);
+      });
+      hit.addEventListener("pointerleave", () => { dot.setAttribute("r", 4.5); tip.hide(); });
+      hit.addEventListener("click", () => { select(i); $("eventSection").scrollIntoView({ behavior: "smooth", block: "start" }); });
+    });
+  });
+  const ticks = [1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600].find(s => D.seconds / s <= 10) || 7200;
+  for (let t = 0; t <= D.seconds; t += ticks) el("text", { x: x(t), y: H - 2, "text-anchor": t ? "middle" : "start" }, svg, num(t) + " с");
+  const lg = $("overviewLegend");
+  for (const [n, c, t] of [[D.events.filter(e => e.removed).length, "var(--good)", "✓ Фильтр убрал"], [D.events.filter(e => !e.removed).length, "var(--critical)", "✕ Фильтр пропустил"]]) {
+    if (!n) continue;
+    const s = document.createElement("span"), i = document.createElement("i");
+    i.className = "dot"; i.style.background = c;
+    s.append(i, t);
+    lg.appendChild(s);
+  }
+})();
+
+/* ---- one event close up ---- */
+let rows = [];
+function drawEvent(e) {
+  const host = $("event");
+  host.replaceChildren();
+  const W = 1040, H = 320, L = 40, R = 12, T = 12, B = 34;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Сигнал до и после фильтра" }, host);
+  const t0 = e.t[0], t1 = e.t[e.t.length - 1] || 1;
+  const x = t => L + (t - t0) / Math.max(t1 - t0, 1) * (W - L - R), y = v => T + (255 - v) / 255 * (H - T - B);
+  for (const v of [0, 64, 128, 192, 255]) {
+    el("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--grid)" }, svg);
+    el("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, svg, v);
+  }
+  const step = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000].find(s => (t1 - t0) / s <= 10) || 30000;
+  for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) el("text", { x: x(t), y: H - 12, "text-anchor": "middle" }, svg, num(t) + " мс");
+  /* steps, not slopes: each value holds until the next report arrives */
+  const path = v => v.map((q, i) => (i ? `H${x(e.t[i]).toFixed(1)}V` : `M${x(e.t[0]).toFixed(1)} `) + y(q).toFixed(1)).join("");
+  for (const [v, c] of [[e.raw, "var(--raw)"], [e.out, "var(--out)"]])
+    el("path", { d: path(v), fill: "none", stroke: c, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }, svg);
+  const cross = el("line", { y1: T, y2: H - B, stroke: "var(--axis)", visibility: "hidden" }, svg);
+  const tip = tooltip(host);
+  svg.addEventListener("pointermove", ev => {
+    const s = host.clientWidth / W, px = (ev.clientX - svg.getBoundingClientRect().left) / s;
+    let i = 0;
+    for (let k = 1; k < e.t.length; k++) if (Math.abs(x(e.t[k]) - px) < Math.abs(x(e.t[i]) - px)) i = k;
+    cross.setAttribute("x1", x(e.t[i])); cross.setAttribute("x2", x(e.t[i])); cross.setAttribute("visibility", "visible");
+    tip.show(x(e.t[i]) * s, (ev.clientY - svg.getBoundingClientRect().top),
+      [[num(e.raw[i]), "геймпад", "var(--raw)"], [num(e.out[i]), "после фильтра", "var(--out)"], [num(e.t[i], 0) + " мс", "от начала"]]);
+  });
+  svg.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); tip.hide(); });
+}
+function select(i) {
+  const e = D.events[i];
+  rows.forEach((r, k) => r.setAttribute("aria-selected", k === i));
+  rows[i].scrollIntoView({ block: "nearest" });
+  $("eventTitle").textContent = `${AXES[e.axis]}: рывок ${num(e.ms)} мс, фильтр ${e.removed ? "его убирает" : "его пропускает"}`;
+  $("eventNote").textContent = `${PHASES[e.phase]}, ${num(e.at, 1)} с от начала записи.` +
+    (e.phase === 1 ? "" : " Стик в это время двигали, поэтому это может быть и настоящее движение.") +
+    " Линия фильтра учитывает также центр и мёртвую зону.";
+  drawEvent(e);
+}
+if (D.events.length) {
+  const b = table("events", ["Ось", "Этап", "Время", "Длительность", "Отклонение", "Фильтр"]);
+  rows = D.events.map((e, i) => {
+    const r = row(b, [AXES[e.axis], PHASES[e.phase], num(e.at, 1) + " с", num(e.ms) + " мс", (e.amp > 0 ? "+" : "−") + num(Math.abs(e.amp)), e.removed ? "✓ убран" : "✕ остался"]);
+    r.tabIndex = 0;
+    r.addEventListener("click", () => select(i));
+    r.addEventListener("keydown", k => { if (k.key === "Enter" || k.key === " ") { k.preventDefault(); select(i); } });
+    return r;
+  });
+  select(0);
+  window.scrollTo(0, 0);
+} else {
+  $("eventSection").remove();
+}
+</script>
+</body>
+</html>

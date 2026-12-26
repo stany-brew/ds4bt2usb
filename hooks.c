@@ -1,5 +1,6 @@
 #include "ds4_proxy.h"
 #include "ds4_protocol.h"
+#include "stick_fix.h"
 #include <setupapi.h>
 #include <string.h>
 #include <stdlib.h>
@@ -105,13 +106,17 @@ static CRITICAL_SECTION g_path_cs;
 static ds4_path_entry_t g_path_map[MAX_PATH_MAP];
 
 /* ---- Active DS4 BT device slots ---- */
-#define MAX_DS4_DEVICES 8
+#define MAX_DS4_DEVICES 16
 typedef struct ds4_device_s {
-    bool             active;
+    bool             active;          /* the handle is open: find_device sees it */
+    bool             in_use;          /* the slot is taken, also while an old handle is being torn down */
+    int              users;           /* hooks working with it right now */
+    bool             quiet;           /* one of very many openings, not worth a place in the log */
     HANDLE           handle;
     USHORT           vendor_id;
     USHORT           product_id;
     bool             is_dualsense;
+    bool             masked;          /* DualSense shown to the game as a DualShock 4 */
     uint8_t          ds5_out_seq;
     bool             is_overlapped;
     DWORD            real_input_len;
@@ -121,11 +126,14 @@ typedef struct ds4_device_s {
     bool             has_cached_calib;
 
     CRITICAL_SECTION io_cs;
-    HANDLE           reader_thread;
+    bool             can_read;
+    HANDLE           reader_thread;   /* for a synchronous handle: only once the game reads the pad */
+    WCHAR            path[512];
     HANDLE           stop_event;
     HANDLE           data_event;      /* auto-reset for sync reads */
     HANDLE           ov_done_event;   /* manual-reset for pending overlapped */
 
+    stick_fix_t      sticks;          /* reader thread only */
     uint8_t          latest_usb[DS4_USB_INPUT_LEN];
     bool             has_fresh;
     uint32_t         rx_count;
@@ -140,6 +148,9 @@ typedef struct ds4_device_s {
 static CRITICAL_SECTION g_dev_cs;
 static ds4_device_t     g_devices[MAX_DS4_DEVICES];
 static volatile LONG    g_active_count = 0;
+static volatile LONG    g_opened = 0;     /* handles tracked so far */
+#define LOG_OPENINGS 60                   /* a game that reopens the pad for every command would flood the log */
+#define DEV_LOG(dev, ...) do { if (!(dev)->quiet) ds4_log(__VA_ARGS__); } while (0)
 
 /* ---- Small wide-string helpers (case-insensitive, CRT-light) ---- */
 static WCHAR w_lower(WCHAR c) {
@@ -186,6 +197,9 @@ static bool is_ds4_bt_path_w(const WCHAR *path) {
     return has_sony && has_pid && is_bt;
 }
 
+/* PID shown to the game for a DualSense in disguise. */
+static USHORT mask_pid(void) { return g_cfg.force_pid == DS4_PID_V1 ? DS4_PID_V1 : DS4_PID_V2; }
+
 static bool path_mentions_sony(const WCHAR *path) {
     return path && (w_strstr_i(path, L"054c") != NULL);
 }
@@ -199,6 +213,11 @@ static void apply_bt_path_spoof_w(WCHAR *str) {
         L"00000000-0000-0000-0000-000000000000");
     w_replace_i_same_len(str, L"vid&0002054c_pid&09cc", L"vid_054c&pid_09cc&usb");
     w_replace_i_same_len(str, L"vid&0002054c_pid&05c4", L"vid_054c&pid_05c4&usb");
+    if (g_cfg.ds5_as_ds4) {
+        const WCHAR *ds4 = mask_pid() == DS4_PID_V1 ? L"vid_054c&pid_05c4&usb" : L"vid_054c&pid_09cc&usb";
+        w_replace_i_same_len(str, L"vid&0002054c_pid&0ce6", ds4);
+        w_replace_i_same_len(str, L"vid&0002054c_pid&0df2", ds4);
+    }
     w_replace_i_same_len(str, L"vid&0002054c_pid&0ce6", L"vid_054c&pid_0ce6&usb");
     w_replace_i_same_len(str, L"vid&0002054c_pid&0df2", L"vid_054c&pid_0df2&usb");
 }
@@ -253,7 +272,9 @@ static bool resolve_real_path_w(const WCHAR *in_path, WCHAR *out_real, size_t ou
     return found;
 }
 
-/* ---- Device lookup ---- */
+/* ---- Device lookup ----
+ * A game may close a handle in one thread while others open, read and write their own (Rewired opens the pad
+ * anew for every command). A slot therefore stays taken until nobody works with it. */
 static ds4_device_t *find_device(HANDLE h) {
     if (!h || h == INVALID_HANDLE_VALUE || g_active_count == 0) return NULL;
     ds4_device_t *res = NULL;
@@ -261,12 +282,23 @@ static ds4_device_t *find_device(HANDLE h) {
     for (int i = 0; i < MAX_DS4_DEVICES; i++) {
         if (g_devices[i].active && g_devices[i].handle == h) {
             res = &g_devices[i];
+            res->users++;
             break;
         }
     }
     LeaveCriticalSection(&g_dev_cs);
     return res;
 }
+
+static void release_device(ds4_device_t **dev) {
+    if (!*dev) return;
+    EnterCriticalSection(&g_dev_cs);
+    (*dev)->users--;
+    LeaveCriticalSection(&g_dev_cs);
+}
+
+/* find_device for the rest of the enclosing block. */
+#define HOLD_DEVICE(dev, h) ds4_device_t *dev __attribute__((cleanup(release_device))) = find_device(h)
 
 /* ---- Send a 78-byte BT output report reliably ---- */
 static bool send_bt_output_report(ds4_device_t *dev, const uint8_t bt_out[DS4_BT_OUTPUT_LEN]) {
@@ -304,11 +336,11 @@ static bool send_bt_output_report(ds4_device_t *dev, const uint8_t bt_out[DS4_BT
         if (dev->tx_count <= 5 || (has_rumble && dev->tx_rumble_logs < 10)) {
             if (has_rumble) dev->tx_rumble_logs++;
             if (dev->is_dualsense) {
-                ds4_log("TX DS5 BT 0x31 #%u (seq=0x%02X f0=0x%02X f1=0x%02X R=%u L=%u RGB=%u,%u,%u)",
+                DEV_LOG(dev, "TX DS5 BT 0x31 #%u (seq=0x%02X f0=0x%02X f1=0x%02X R=%u L=%u RGB=%u,%u,%u)",
                     dev->tx_count, bt_out[1], bt_out[3], bt_out[4], bt_out[5], bt_out[6],
                     bt_out[47], bt_out[48], bt_out[49]);
             } else {
-                ds4_log("TX BT 0x11 #%u (hw=0x%02X f0=0x%02X f1=0x%02X R=%u L=%u RGB=%u,%u,%u)",
+                DEV_LOG(dev, "TX BT 0x11 #%u (hw=0x%02X f0=0x%02X f1=0x%02X R=%u L=%u RGB=%u,%u,%u)",
                     dev->tx_count, bt_out[1], bt_out[3], bt_out[4], bt_out[6], bt_out[7],
                     bt_out[8], bt_out[9], bt_out[10]);
             }
@@ -320,43 +352,61 @@ static bool send_bt_output_report(ds4_device_t *dev, const uint8_t bt_out[DS4_BT
 }
 
 /* ---- Background reader thread (reads BT 0x11 / 0x01 into internal 547-byte buffer) ---- */
+/* Windows lets only one operation at a time through a synchronous handle. A read waiting there all the time
+ * holds up everything else the game does with it: Rewired asks for HidD_GetPreparsedData on every input event,
+ * each waited for the next report, and Absolute Drift never got to the end of its message queue. So the
+ * reader opens the pad for itself; the game's own handle is only the fallback (it may be opened exclusively). */
 static DWORD WINAPI ds4_reader_thread(LPVOID param) {
     ds4_device_t *dev = (ds4_device_t *)param;
+    HANDLE src = dev->handle;
+    bool overlapped = dev->is_overlapped;
+    if (!overlapped) {
+        HANDLE own = orig_CreateFileW(dev->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        if (own != INVALID_HANDLE_VALUE) { src = own; overlapped = true; }
+        else ds4_log("Reader has no handle of its own (err=%lu), sharing the game's", GetLastError());
+    }
     DWORD buf_size = dev->is_dualsense
         ? DS4_BT_INPUT_FULL_LEN
         : (dev->real_input_len > DS4_BT_MAX_REPORT_LEN ? dev->real_input_len : DS4_BT_MAX_REPORT_LEN);
     uint8_t *raw = (uint8_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, buf_size);
-    if (!raw) return 1;
+    if (!raw) {
+        if (src != dev->handle) orig_CloseHandle(src);
+        return 1;
+    }
 
     HANDLE read_evt = NULL;
-    if (dev->is_overlapped) {
+    if (overlapped) {
         read_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
     }
 
-    ds4_log("Reader thread started for handle=%p (buf=%lu overlapped=%d)",
-            dev->handle, buf_size, dev->is_overlapped ? 1 : 0);
+    DEV_LOG(dev, "Reader thread started for handle=%p (buf=%lu overlapped=%d own=%d)",
+            dev->handle, buf_size, overlapped ? 1 : 0, src != dev->handle ? 1 : 0);
 
     while (WaitForSingleObject(dev->stop_event, 0) != WAIT_OBJECT_0) {
         DWORD got = 0;
         BOOL ok = FALSE;
 
-        if (dev->is_overlapped && read_evt) {
+        if (overlapped) {
+            if (!read_evt) break;
             ResetEvent(read_evt);
             OVERLAPPED ov;
             ZeroMemory(&ov, sizeof(ov));
             ov.hEvent = read_evt;
-            ok = orig_ReadFile(dev->handle, raw, buf_size, &got, &ov);
+            ok = orig_ReadFile(src, raw, buf_size, &got, &ov);
             if (!ok) {
                 DWORD err = GetLastError();
                 if (err == ERROR_IO_PENDING) {
                     HANDLE waits[2] = { dev->stop_event, read_evt };
                     DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                     if (wr == WAIT_OBJECT_0) {
-                        if (orig_CancelIoEx) orig_CancelIoEx(dev->handle, &ov);
+                        /* The buffer and ov belong to Windows until the read has really ended. */
+                        if (orig_CancelIoEx) orig_CancelIoEx(src, &ov);
+                        orig_GetOverlappedResult(src, &ov, &got, TRUE);
                         break;
                     }
                     if (wr == WAIT_OBJECT_0 + 1) {
-                        ok = orig_GetOverlappedResult(dev->handle, &ov, &got, FALSE);
+                        ok = orig_GetOverlappedResult(src, &ov, &got, FALSE);
                     }
                 } else {
                     ds4_log("BT ReadFile error=%lu, stopping reader", err);
@@ -364,10 +414,10 @@ static DWORD WINAPI ds4_reader_thread(LPVOID param) {
                 }
             }
         } else {
-            ok = orig_ReadFile(dev->handle, raw, buf_size, &got, NULL);
+            ok = orig_ReadFile(src, raw, buf_size, &got, NULL);
             if (!ok) {
                 DWORD err = GetLastError();
-                ds4_log("BT ReadFile(sync) error=%lu, stopping reader", err);
+                DEV_LOG(dev, "BT ReadFile(sync) error=%lu, stopping reader", err);
                 break;
             }
         }
@@ -387,6 +437,8 @@ static DWORD WINAPI ds4_reader_thread(LPVOID param) {
             ? ds5_bt_input_to_usb(raw, got, usb)
             : ds4_bt_input_to_usb(raw, got, usb);
         if (!converted) continue;
+        stick_fix_apply(&dev->sticks, usb, dev->is_dualsense, raw[0] == full_id);
+        if (dev->masked) ds5_input_to_ds4(usb, raw[0] == full_id, usb);
 
         EnterCriticalSection(&dev->io_cs);
         memcpy(dev->latest_usb, usb, DS4_USB_INPUT_LEN);
@@ -412,14 +464,22 @@ static DWORD WINAPI ds4_reader_thread(LPVOID param) {
         LeaveCriticalSection(&dev->io_cs);
 
         if (rxn == 1) {
-            ds4_log("First RX report translated: BT id=0x%02X len=%lu -> USB 0x01 64B", raw[0], got);
+            DEV_LOG(dev, "First RX report translated: BT id=0x%02X len=%lu -> USB 0x01 64B", raw[0], got);
         }
     }
 
     if (read_evt) orig_CloseHandle(read_evt);
+    if (src != dev->handle) orig_CloseHandle(src);
     HeapFree(GetProcessHeap(), 0, raw);
-    ds4_log("Reader thread exited for handle=%p", dev->handle);
+    DEV_LOG(dev, "Reader thread exited for handle=%p", dev->handle);
     return 0;
+}
+
+static void start_reader(ds4_device_t *dev) {
+    EnterCriticalSection(&dev->io_cs);
+    if (dev->can_read && !dev->reader_thread && WaitForSingleObject(dev->stop_event, 0) != WAIT_OBJECT_0)
+        dev->reader_thread = CreateThread(NULL, 0, ds4_reader_thread, dev, 0, NULL);
+    LeaveCriticalSection(&dev->io_cs);
 }
 
 static void ensure_hid_orig(void) {
@@ -466,7 +526,7 @@ static void try_track_ds4_handle(HANDLE h, const WCHAR *path, DWORD access, DWOR
     EnterCriticalSection(&g_dev_cs);
     int slot = -1;
     for (int i = 0; i < MAX_DS4_DEVICES; i++) {
-        if (!g_devices[i].active) { slot = i; break; }
+        if (!g_devices[i].in_use) { slot = i; break; }
     }
     if (slot < 0) {
         LeaveCriticalSection(&g_dev_cs);
@@ -477,12 +537,17 @@ static void try_track_ds4_handle(HANDLE h, const WCHAR *path, DWORD access, DWOR
     ds4_device_t *dev = &g_devices[slot];
     ZeroMemory(dev, sizeof(*dev));
     InitializeCriticalSection(&dev->io_cs);
-    dev->active = true;
+    dev->active = dev->in_use = true;
+    LONG opened = InterlockedIncrement(&g_opened);
+    dev->quiet = opened > LOG_OPENINGS;
     dev->handle = h;
     dev->vendor_id = attr.VendorID;
     dev->product_id = attr.ProductID;
     dev->is_dualsense = is_ds5;
+    dev->masked = is_ds5 && g_cfg.ds5_as_ds4;
     dev->is_overlapped = (flags & FILE_FLAG_OVERLAPPED) != 0;
+    dev->can_read = can_read;
+    lstrcpynW(dev->path, path, 512);
     dev->real_input_len = in_len;
     dev->real_output_len = out_len;
     dev->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -491,8 +556,11 @@ static void try_track_ds4_handle(HANDLE h, const WCHAR *path, DWORD access, DWOR
     InterlockedIncrement(&g_active_count);
     LeaveCriticalSection(&g_dev_cs);
 
-    ds4_log("TRACKED %s BT handle=%p VID=%04X PID=%04X access=0x%lX overlapped=%d",
+    DEV_LOG(dev, "TRACKED %s BT handle=%p VID=%04X PID=%04X access=0x%lX overlapped=%d",
             is_ds5 ? "DS5" : "DS4", h, attr.VendorID, attr.ProductID, access, dev->is_overlapped ? 1 : 0);
+
+    if (opened == LOG_OPENINGS) ds4_log("The game keeps opening the pad anew, further openings are not logged");
+    if (dev->masked) DEV_LOG(dev, "DualSense is presented as DualShock 4 (PID=%04X)", mask_pid());
 
     /* Query BT Feature Report 0x05 (41B) to enable full 0x11 (DS4) or 0x31 (DS5) BT reporting. */
     if (orig_HidD_GetFeature) {
@@ -501,16 +569,28 @@ static void try_track_ds4_handle(HANDLE h, const WCHAR *path, DWORD access, DWOR
         bt_calib[0] = DS4_REPORT_BT_CALIB;
         if (orig_HidD_GetFeature(h, bt_calib, 41)) {
             if (is_ds5) {
-                ds4_log("Enabled full DS5 BT 0x31 mode via Feature 0x05");
+                if (dev->masked) dev->has_cached_calib = ds5_calib_to_ds4(bt_calib, 41, dev->cached_calib_usb);
+                DEV_LOG(dev, "Enabled full DS5 BT 0x31 mode via Feature 0x05");
             } else if (ds4_bt_calib_to_usb(bt_calib, 41, dev->cached_calib_usb, sizeof(dev->cached_calib_usb))) {
                 dev->has_cached_calib = true;
-                ds4_log("Enabled full BT 0x11 mode via Feature 0x05 and cached USB 0x02 calibration");
+                DEV_LOG(dev, "Enabled full BT 0x11 mode via Feature 0x05 and cached USB 0x02 calibration");
             }
         } else {
             ds4_log("Feature 0x05 query failed err=%lu (handle=%p access=0x%lX)", GetLastError(), h, access);
         }
     }
 
+    /* Once per connection: a game that opens the pad anew for every command would get its rumble cut by ours. */
+    static WCHAR s_led_path[512];
+    static DWORD s_led_tick;
+    if (can_write && g_cfg.set_initial_led) {
+        EnterCriticalSection(&g_dev_cs);
+        bool again = s_led_path[0] && lstrcmpiW(s_led_path, path) == 0 && GetTickCount() - s_led_tick < 10000;
+        lstrcpynW(s_led_path, path, 512);
+        s_led_tick = GetTickCount();
+        LeaveCriticalSection(&g_dev_cs);
+        if (again) can_write = false;
+    }
     if (can_write && g_cfg.set_initial_led) {
         uint8_t led_pkt[DS4_BT_OUTPUT_LEN];
         if (is_ds5) {
@@ -526,10 +606,25 @@ static void try_track_ds4_handle(HANDLE h, const WCHAR *path, DWORD access, DWOR
     }
 
     if (can_read) {
-        dev->reader_thread = CreateThread(NULL, 0, ds4_reader_thread, dev, 0, NULL);
+        if (dev->is_overlapped) start_reader(dev);
     } else {
-        ds4_log("Metadata-only handle=%p (no GENERIC_READ); skipping reader thread", h);
+        DEV_LOG(dev, "Metadata-only handle=%p (no GENERIC_READ); skipping reader thread", h);
     }
+}
+
+static void cancel_pending_ov(ds4_device_t *dev, LPOVERLAPPED ov) {
+    EnterCriticalSection(&dev->io_cs);
+    if (dev->pending_ov != NULL && (ov == NULL || dev->pending_ov == ov)) {
+        HANDLE ev = dev->pending_ov->hEvent;
+        dev->pending_ov->Internal = 0xC0000120; /* STATUS_CANCELLED */
+        dev->pending_ov->InternalHigh = 0;
+        dev->pending_ov = NULL;
+        dev->pending_buf = NULL;
+        dev->pending_len = 0;
+        SetEvent(dev->ov_done_event);
+        if (ev) SetEvent(ev);
+    }
+    LeaveCriticalSection(&dev->io_cs);
 }
 
 static void untrack_ds4_handle(HANDLE h) {
@@ -547,17 +642,33 @@ static void untrack_ds4_handle(HANDLE h) {
     LeaveCriticalSection(&g_dev_cs);
     if (!dev) return;
 
-    ds4_log("Closing tracked DS4 BT handle=%p (rx=%u tx=%u)", h, dev->rx_count, dev->tx_count);
+    DEV_LOG(dev, "Closing tracked DS4 BT handle=%p (rx=%u tx=%u)", h, dev->rx_count, dev->tx_count);
     SetEvent(dev->stop_event);
-    if (orig_CancelIoEx) orig_CancelIoEx(h, NULL);
-    if (dev->reader_thread) {
-        WaitForSingleObject(dev->reader_thread, 500);
-        orig_CloseHandle(dev->reader_thread);
+    cancel_pending_ov(dev, NULL);
+
+    /* Everybody has to leave before the handle is closed: its value may be given to another file at once.
+     * The reads are cancelled again and again, one may have begun just after the previous attempt. */
+    bool quiet = false;
+    for (DWORD start = GetTickCount(); !quiet && GetTickCount() - start < 2000; ) {
+        if (orig_CancelIoEx) orig_CancelIoEx(h, NULL);
+        bool reader_gone = !dev->reader_thread || WaitForSingleObject(dev->reader_thread, 5) == WAIT_OBJECT_0;
+        EnterCriticalSection(&g_dev_cs);
+        quiet = reader_gone && dev->users == 0;
+        LeaveCriticalSection(&g_dev_cs);
+        if (!quiet && reader_gone) Sleep(1);
     }
+    if (!quiet) {           /* better to lose a slot than to pull it from under a running thread */
+        ds4_log("Handle=%p is still busy, its slot stays taken", h);
+        return;
+    }
+    if (dev->reader_thread) orig_CloseHandle(dev->reader_thread);
     if (dev->stop_event) orig_CloseHandle(dev->stop_event);
     if (dev->data_event) orig_CloseHandle(dev->data_event);
     if (dev->ov_done_event) orig_CloseHandle(dev->ov_done_event);
     DeleteCriticalSection(&dev->io_cs);
+    EnterCriticalSection(&g_dev_cs);
+    dev->in_use = false;
+    LeaveCriticalSection(&g_dev_cs);
 }
 
 /* ================= HOOK IMPLEMENTATIONS ================= */
@@ -613,8 +724,13 @@ static HANDLE WINAPI hook_CreateFileW(
         was_spoofed = true;
     }
 
+    if (path_mentions_sony(use_name) && ds4_bridge_hides(use_name)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+
     HANDLE h = orig_CreateFileW(use_name, access, share, sa, disp, flags, tmpl);
-    if (path_mentions_sony(use_name) || was_spoofed) {
+    if ((path_mentions_sony(use_name) || was_spoofed) && (g_opened < LOG_OPENINGS || h == INVALID_HANDLE_VALUE)) {
         ds4_log("CreateFileW h=%p access=0x%lX share=0x%lX flags=0x%lX err=%lu spoofed=%d path=%ls",
                 h, access, share, flags, (h == INVALID_HANDLE_VALUE ? GetLastError() : 0), was_spoofed ? 1 : 0, use_name ? use_name : L"?");
     }
@@ -631,7 +747,13 @@ static HANDLE WINAPI hook_CreateFileA(
     WCHAR name_w[512];
     if (name && MultiByteToWideChar(CP_ACP, 0, name, -1, name_w, 512) > 0) {
         WCHAR real_w[512];
-        if (resolve_real_path_w(name_w, real_w, 512)) {
+        bool was_spoofed = resolve_real_path_w(name_w, real_w, 512);
+        const WCHAR *use_w = was_spoofed ? real_w : name_w;
+        if (path_mentions_sony(use_w) && ds4_bridge_hides(use_w)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return INVALID_HANDLE_VALUE;
+        }
+        if (was_spoofed) {
             HANDLE h = orig_CreateFileW(real_w, access, share, sa, disp, flags, tmpl);
             ds4_log("CreateFileA(spoof) h=%p access=0x%lX flags=0x%lX path=%ls", h, access, flags, real_w);
             if (h != INVALID_HANDLE_VALUE) try_track_ds4_handle(h, real_w, access, flags);
@@ -687,10 +809,15 @@ static BOOL WINAPI hook_SetupDiGetDeviceRegistryPropertyW(
 }
 
 static BOOLEAN WINAPI hook_HidD_SetFeature(HANDLE h, PVOID buf, ULONG len) {
-    ds4_device_t *dev = find_device(h);
+    HOLD_DEVICE(dev, h);
     if (dev && buf && len > 0) {
         const uint8_t *b = (const uint8_t *)buf;
         uint8_t id = b[0];
+        if (dev->masked) {
+            /* Commands meant for a DualShock 4 must not reach a DualSense. */
+            ds4_log("HidD_SetFeature(0x%02X, %luB) swallowed, the pad is a DualSense", id, len);
+            return TRUE;
+        }
         /* USB-only DS4 feature 0x14 (17B) / DS5 feature 0x08 (48B):
          * On BT we already switched to full 0x11 / 0x31 mode via Feature 0x05.
          * Accept cleanly so libScePad proceeds to calibration + ReadFile. */
@@ -710,7 +837,9 @@ static BOOLEAN WINAPI hook_HidD_SetFeature(HANDLE h, PVOID buf, ULONG len) {
 
 static BOOLEAN WINAPI hook_HidD_GetProductString(HANDLE h, PVOID buf, ULONG len) {
     BOOLEAN ok = orig_HidD_GetProductString(h, buf, len);
-    if (ok && buf && find_device(h)) {
+    HOLD_DEVICE(dev, ok && buf ? h : NULL);
+    if (dev) {
+        if (dev->masked && len >= sizeof(L"Wireless Controller")) lstrcpyW((WCHAR *)buf, L"Wireless Controller");
         ds4_log("HidD_GetProductString -> %ls", (WCHAR *)buf);
     }
     return ok;
@@ -718,7 +847,8 @@ static BOOLEAN WINAPI hook_HidD_GetProductString(HANDLE h, PVOID buf, ULONG len)
 
 static BOOLEAN WINAPI hook_HidD_GetManufacturerString(HANDLE h, PVOID buf, ULONG len) {
     BOOLEAN ok = orig_HidD_GetManufacturerString(h, buf, len);
-    if (ok && buf && find_device(h)) {
+    HOLD_DEVICE(dev, ok && buf ? h : NULL);
+    if (dev) {
         ds4_log("HidD_GetManufacturerString -> %ls", (WCHAR *)buf);
     }
     return ok;
@@ -726,7 +856,8 @@ static BOOLEAN WINAPI hook_HidD_GetManufacturerString(HANDLE h, PVOID buf, ULONG
 
 static BOOLEAN WINAPI hook_HidD_GetSerialNumberString(HANDLE h, PVOID buf, ULONG len) {
     BOOLEAN ok = orig_HidD_GetSerialNumberString(h, buf, len);
-    if (ok && buf && find_device(h)) {
+    HOLD_DEVICE(dev, ok && buf ? h : NULL);
+    if (dev) {
         ds4_log("HidD_GetSerialNumberString -> %ls", (WCHAR *)buf);
     }
     return ok;
@@ -735,10 +866,12 @@ static BOOLEAN WINAPI hook_HidD_GetSerialNumberString(HANDLE h, PVOID buf, ULONG
 static BOOLEAN WINAPI hook_HidD_GetAttributes(HANDLE h, PDS4_HIDD_ATTRIBUTES attr) {
     BOOLEAN ok = orig_HidD_GetAttributes(h, attr);
     if (ok && attr && sony_is_vid_pid(attr->VendorID, attr->ProductID)) {
-        ds4_device_t *dev = find_device(h);
+        HOLD_DEVICE(dev, h);
         USHORT orig_ver = attr->VersionNumber;
         if (dev != NULL) {
-            if (!dev->is_dualsense && g_cfg.force_pid != 0) {
+            if (dev->masked) {
+                attr->ProductID = mask_pid();
+            } else if (!dev->is_dualsense && g_cfg.force_pid != 0) {
                 attr->ProductID = (USHORT)g_cfg.force_pid;
             }
             if (g_cfg.force_version != 0 && attr->VersionNumber == 0x0000) {
@@ -785,7 +918,48 @@ typedef struct _DS4_HIDP_VALUE_CAPS {
     USHORT  DataIndexMax;
 } DS4_HIDP_VALUE_CAPS;
 
+/* Feature reports from the USB descriptor of a DualShock 4 (all of 8-bit fields). libScePad and others look
+ * for them to tell the model and the connection. */
+static const struct { UCHAR id; USHORT page, usage, count; } k_ds4_features[] = {
+    { 0x04, 0xFF00, 0x23, 0x24 }, { 0x02, 0xFF00, 0x24, 0x24 }, { 0x08, 0xFF00, 0x25, 0x03 }, { 0x10, 0xFF00, 0x26, 0x04 },
+    { 0x11, 0xFF00, 0x27, 0x02 }, { 0x12, 0xFF02, 0x21, 0x0F }, { 0x13, 0xFF02, 0x22, 0x16 }, { 0x14, 0xFF05, 0x20, 0x10 },
+    { 0x15, 0xFF05, 0x21, 0x2C }, { 0x80, 0xFF80, 0x20, 0x06 }, { 0x81, 0xFF80, 0x21, 0x06 }, { 0x82, 0xFF80, 0x22, 0x05 },
+    { 0x83, 0xFF80, 0x23, 0x01 }, { 0x84, 0xFF80, 0x24, 0x04 }, { 0x85, 0xFF80, 0x25, 0x06 }, { 0x86, 0xFF80, 0x26, 0x06 },
+    { 0x87, 0xFF80, 0x27, 0x23 }, { 0x88, 0xFF80, 0x28, 0x22 }, { 0x89, 0xFF80, 0x29, 0x02 }, { 0x90, 0xFF80, 0x30, 0x05 },
+    { 0x91, 0xFF80, 0x31, 0x03 }, { 0x92, 0xFF80, 0x32, 0x03 }, { 0x93, 0xFF80, 0x33, 0x0C }, { 0xA0, 0xFF80, 0x40, 0x06 },
+    { 0xA1, 0xFF80, 0x41, 0x01 }, { 0xA2, 0xFF80, 0x42, 0x01 }, { 0xA3, 0xFF80, 0x43, 0x30 }, { 0xA4, 0xFF80, 0x44, 0x0D },
+};
+#define DS4_FEATURE_CAPS ((USHORT)(sizeof(k_ds4_features) / sizeof(k_ds4_features[0])))
+
+/* The caps functions get no device handle, so a DualSense on Bluetooth is told by its report length. */
+static bool is_masked_caps(const DS4_HIDP_CAPS *c) {
+    return g_cfg.ds5_as_ds4 && c->UsagePage == 0x01 && c->Usage == 0x05 && c->InputReportByteLength == DS4_BT_INPUT_FULL_LEN;
+}
+
 static LONG WINAPI hook_HidP_GetValueCaps(int type, PVOID caps, PUSHORT len, PVOID pp) {
+    DS4_HIDP_CAPS real;
+    if (type == 2 /* HidP_Feature */ && g_cfg.ds5_as_ds4 && caps && len && orig_HidP_GetCaps &&
+        orig_HidP_GetCaps(pp, &real) == DS4_HIDP_STATUS_SUCCESS && is_masked_caps(&real)) {
+        DS4_HIDP_VALUE_CAPS *vc = (DS4_HIDP_VALUE_CAPS *)caps;
+        USHORT n = *len < DS4_FEATURE_CAPS ? *len : DS4_FEATURE_CAPS;
+        ZeroMemory(vc, n * sizeof(*vc));
+        for (USHORT i = 0; i < n; i++) {
+            vc[i].ReportID = k_ds4_features[i].id;
+            vc[i].UsagePage = k_ds4_features[i].page;
+            vc[i].LinkUsagePage = 0x01;
+            vc[i].LinkUsage = 0x05;
+            vc[i].Usage = vc[i].UsageMax = k_ds4_features[i].usage;
+            vc[i].BitField = 0x02;
+            vc[i].IsAbsolute = TRUE;
+            vc[i].BitSize = 8;
+            vc[i].ReportCount = k_ds4_features[i].count;
+            vc[i].LogicalMax = vc[i].PhysicalMax = 255;
+            vc[i].DataIndexMin = vc[i].DataIndexMax = i;
+        }
+        *len = n;
+        ds4_log("HidP_GetValueCaps(Feature): answered as a DualShock 4 (n=%u)", n);
+        return DS4_HIDP_STATUS_SUCCESS;
+    }
     LONG st = orig_HidP_GetValueCaps(type, caps, len, pp);
     if (st == DS4_HIDP_STATUS_SUCCESS && type == 2 /* HidP_Feature */ && caps && len && g_cfg.spoof_device_path) {
         DS4_HIDP_VALUE_CAPS *vc = (DS4_HIDP_VALUE_CAPS *)caps;
@@ -826,7 +1000,8 @@ static LONG WINAPI hook_HidP_GetCaps(PVOID preparsed, PDS4_HIDP_CAPS caps) {
     if (st == DS4_HIDP_STATUS_SUCCESS && caps) {
         if (caps->UsagePage == 0x01 && caps->Usage == 0x05 && caps->InputReportByteLength > DS4_USB_INPUT_LEN) {
             static int s_caps_logs = 0;
-            USHORT target_out = (caps->InputReportByteLength == DS4_BT_INPUT_FULL_LEN)
+            bool masked = is_masked_caps(caps);
+            USHORT target_out = (caps->InputReportByteLength == DS4_BT_INPUT_FULL_LEN && !masked)
                 ? DS5_USB_OUTPUT_LEN   /* DualSense BT: In=78 Out=547 Feat=547 -> USB 64/48/64 */
                 : DS4_USB_OUTPUT_LEN;  /* DS4 BT:       In=547 Out=547 Feat=64 -> USB 64/32/64 */
             if (s_caps_logs < 6) {
@@ -837,13 +1012,14 @@ static LONG WINAPI hook_HidP_GetCaps(PVOID preparsed, PDS4_HIDP_CAPS caps) {
             caps->InputReportByteLength = DS4_USB_INPUT_LEN;
             caps->OutputReportByteLength = target_out;
             caps->FeatureReportByteLength = DS4_USB_FEATURE_LEN;
+            if (masked) caps->NumberFeatureValueCaps = DS4_FEATURE_CAPS;
         }
     }
     return st;
 }
 
 static BOOLEAN WINAPI hook_HidD_GetFeature(HANDLE h, PVOID buf, ULONG len) {
-    ds4_device_t *dev = find_device(h);
+    HOLD_DEVICE(dev, h);
     if (!dev || !buf || len == 0) {
         return orig_HidD_GetFeature(h, buf, len);
     }
@@ -852,11 +1028,24 @@ static BOOLEAN WINAPI hook_HidD_GetFeature(HANDLE h, PVOID buf, ULONG len) {
     uint8_t id = b[0];
 
     /* DualSense uses native Feature 0x05 (calib), 0x09 (MAC), and 0x20 (firmware) over BT. */
-    if (dev->is_dualsense) {
+    if (dev->is_dualsense && !dev->masked) {
         BOOLEAN ok = orig_HidD_GetFeature(h, buf, len);
         ds4_log("DS5 HidD_GetFeature id=0x%02X len=%lu ok=%d err=%lu h=%p",
                 id, len, ok ? 1 : 0, ok ? 0 : GetLastError(), h);
         return ok;
+    }
+
+    /* Feature ids mean different things on the two pads: a disguised DualSense answers only the known ones. */
+    if (dev->masked && id == 0xA3) {
+        memcpy(b, ds4_firmware_report, len < DS4_USB_FIRMWARE_LEN ? len : DS4_USB_FIRMWARE_LEN);
+        ds4_log("Served Feature 0xA3 of a DualShock 4 (len=%lu)", len);
+        return TRUE;
+    }
+    if (dev->masked && ((id == DS4_REPORT_USB_CALIB && !dev->has_cached_calib) ||
+                        (id != DS4_REPORT_USB_CALIB && id != DS4_REPORT_USB_MAC))) {
+        ds4_log("Feature 0x%02X (len=%lu) is not available on a disguised DualSense", id, len);
+        SetLastError(ERROR_INVALID_FUNCTION);
+        return FALSE;
     }
 
     /* USB 0xA3 (firmware/date info, 49B): try native 0xA3 first, fall back to BT 0x06 (53B) */
@@ -957,10 +1146,13 @@ static BOOLEAN WINAPI hook_HidD_GetFeature(HANDLE h, PVOID buf, ULONG len) {
 }
 
 static BOOLEAN WINAPI hook_HidD_GetInputReport(HANDLE h, PVOID buf, ULONG len) {
-    ds4_device_t *dev = find_device(h);
+    HOLD_DEVICE(dev, h);
     if (!dev || !buf || len == 0) {
         return orig_HidD_GetInputReport(h, buf, len);
     }
+
+    start_reader(dev);
+    for (int i = 0; i < 25 && dev->rx_count == 0 && dev->reader_thread; i++) Sleep(2);     /* the first report */
 
     EnterCriticalSection(&dev->io_cs);
     if (dev->rx_count > 0) {
@@ -973,34 +1165,43 @@ static BOOLEAN WINAPI hook_HidD_GetInputReport(HANDLE h, PVOID buf, ULONG len) {
     return orig_HidD_GetInputReport(h, buf, len);
 }
 
+/* USB output report of the pad the game believes in -> Bluetooth report of the real one. */
+static bool translate_output(ds4_device_t *dev, const uint8_t *b, DWORD len, uint8_t bt_out[DS4_BT_OUTPUT_LEN]) {
+    if (dev->masked) {
+        uint8_t ds5[DS5_USB_OUTPUT_LEN], usb[DS4_USB_OUTPUT_LEN];
+        if (ds4_bt_output_to_usb(b, len, usb)) { b = usb; len = sizeof(usb); }   /* the game knows it is on Bluetooth */
+        return ds4_output_to_ds5(b, len, ds5) && ds5_usb_output_to_bt(ds5, sizeof(ds5), dev->ds5_out_seq++, bt_out);
+    }
+    if (dev->is_dualsense) {
+        return b[0] == DS5_REPORT_USB_OUTPUT && len >= 2 && ds5_usb_output_to_bt(b, len, dev->ds5_out_seq++, bt_out);
+    }
+    return ds4_usb_output_to_bt(b, len, bt_out);
+}
+
 static BOOLEAN WINAPI hook_HidD_SetOutputReport(HANDLE h, PVOID buf, ULONG len) {
-    ds4_device_t *dev = find_device(h);
+    HOLD_DEVICE(dev, h);
     if (!dev || !buf || len == 0) {
         return orig_HidD_SetOutputReport(h, buf, len);
     }
-    const uint8_t *b = (const uint8_t *)buf;
-    if (dev->is_dualsense && b[0] == DS5_REPORT_USB_OUTPUT && len >= 2) {
-        uint8_t bt_out[DS4_BT_OUTPUT_LEN];
-        if (ds5_usb_output_to_bt(b, len, dev->ds5_out_seq++, bt_out)) {
-            return send_bt_output_report(dev, bt_out) ? TRUE : FALSE;
-        }
-    } else if (!dev->is_dualsense && b[0] == DS4_REPORT_USB_OUTPUT && len >= 11) {
-        uint8_t bt_out[DS4_BT_OUTPUT_LEN];
-        if (ds4_usb_output_to_bt(b, len, bt_out)) {
-            return send_bt_output_report(dev, bt_out) ? TRUE : FALSE;
-        }
-    }
+    uint8_t bt_out[DS4_BT_OUTPUT_LEN];
+    if (translate_output(dev, (const uint8_t *)buf, len, bt_out)) return send_bt_output_report(dev, bt_out) ? TRUE : FALSE;
+    if (dev->masked) return TRUE;       /* not for a DualSense */
     return orig_HidD_SetOutputReport(h, buf, len);
 }
 
 static BOOL WINAPI hook_ReadFile(HANDLE h, LPVOID buf, DWORD len, LPDWORD read, LPOVERLAPPED ov) {
-    ds4_device_t *dev = find_device(h);
+    HOLD_DEVICE(dev, h);
     if (!dev) {
         return orig_ReadFile(h, buf, len, read, ov);
     }
 
     if (ov != NULL) {
         EnterCriticalSection(&dev->io_cs);
+        if (WaitForSingleObject(dev->stop_event, 0) == WAIT_OBJECT_0) {     /* being closed in another thread */
+            LeaveCriticalSection(&dev->io_cs);
+            SetLastError(ERROR_OPERATION_ABORTED);
+            return FALSE;
+        }
         if (dev->has_fresh) {
             DWORD copy_len = len < DS4_USB_INPUT_LEN ? len : DS4_USB_INPUT_LEN;
             memcpy(buf, dev->latest_usb, copy_len);
@@ -1025,15 +1226,17 @@ static BOOL WINAPI hook_ReadFile(HANDLE h, LPVOID buf, DWORD len, LPDWORD read, 
     }
 
     /* Synchronous read */
+    start_reader(dev);
+    if (!dev->reader_thread) return orig_ReadFile(h, buf, len, read, ov);
     EnterCriticalSection(&dev->io_cs);
     bool have = dev->has_fresh;
     LeaveCriticalSection(&dev->io_cs);
     if (!have) {
-        HANDLE waits[2] = { dev->stop_event, dev->data_event };
-        DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        HANDLE waits[3] = { dev->stop_event, dev->data_event, dev->reader_thread };
+        DWORD wr = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
         if (wr != WAIT_OBJECT_0 + 1) {
             if (read) *read = 0;
-            SetLastError(ERROR_OPERATION_ABORTED);
+            SetLastError(wr == WAIT_OBJECT_0 + 2 ? ERROR_DEVICE_NOT_CONNECTED : ERROR_OPERATION_ABORTED);
             return FALSE;
         }
     }
@@ -1052,21 +1255,15 @@ static BOOL WINAPI hook_ReadFile(HANDLE h, LPVOID buf, DWORD len, LPDWORD read, 
 }
 
 static BOOL WINAPI hook_WriteFile(HANDLE h, LPCVOID buf, DWORD len, LPDWORD written, LPOVERLAPPED ov) {
-    ds4_device_t *dev = find_device(h);
+    HOLD_DEVICE(dev, h);
     if (!dev || !buf || len == 0) {
         return orig_WriteFile(h, buf, len, written, ov);
     }
 
-    const uint8_t *b = (const uint8_t *)buf;
-    bool handled = false;
     uint8_t bt_out[DS4_BT_OUTPUT_LEN];
-    if (dev->is_dualsense && b[0] == DS5_REPORT_USB_OUTPUT && len >= 2) {
-        handled = ds5_usb_output_to_bt(b, len, dev->ds5_out_seq++, bt_out);
-    } else if (!dev->is_dualsense && b[0] == DS4_REPORT_USB_OUTPUT && len >= 11) {
-        handled = ds4_usb_output_to_bt(b, len, bt_out);
-    }
-    if (handled) {
-        bool ok = send_bt_output_report(dev, bt_out);
+    bool handled = translate_output(dev, (const uint8_t *)buf, len, bt_out);
+    if (handled || dev->masked) {       /* anything unknown to a DualSense is dropped */
+        bool ok = !handled || send_bt_output_report(dev, bt_out);
         if (written) *written = ok ? len : 0;
         if (ov) {
             ov->Internal = ok ? 0 : 0xC0000001;
@@ -1079,7 +1276,7 @@ static BOOL WINAPI hook_WriteFile(HANDLE h, LPCVOID buf, DWORD len, LPDWORD writ
 }
 
 static BOOL WINAPI hook_GetOverlappedResult(HANDLE h, LPOVERLAPPED ov, LPDWORD transferred, BOOL wait) {
-    ds4_device_t *dev = find_device(h);
+    HOLD_DEVICE(dev, h);
     if (!dev || !ov) {
         return orig_GetOverlappedResult(h, ov, transferred, wait);
     }
@@ -1114,7 +1311,7 @@ static BOOL WINAPI hook_GetOverlappedResult(HANDLE h, LPOVERLAPPED ov, LPDWORD t
 }
 
 static BOOL WINAPI hook_GetOverlappedResultEx(HANDLE h, LPOVERLAPPED ov, LPDWORD transferred, DWORD timeout, BOOL alertable) {
-    ds4_device_t *dev = find_device(h);
+    HOLD_DEVICE(dev, h);
     if (!dev || !ov) {
         return orig_GetOverlappedResultEx(h, ov, transferred, timeout, alertable);
     }
@@ -1138,23 +1335,8 @@ static BOOL WINAPI hook_GetOverlappedResultEx(HANDLE h, LPOVERLAPPED ov, LPDWORD
     return hook_GetOverlappedResult(h, ov, transferred, FALSE);
 }
 
-static void cancel_pending_ov(ds4_device_t *dev, LPOVERLAPPED ov) {
-    EnterCriticalSection(&dev->io_cs);
-    if (dev->pending_ov != NULL && (ov == NULL || dev->pending_ov == ov)) {
-        HANDLE ev = dev->pending_ov->hEvent;
-        dev->pending_ov->Internal = 0xC0000120; /* STATUS_CANCELLED */
-        dev->pending_ov->InternalHigh = 0;
-        dev->pending_ov = NULL;
-        dev->pending_buf = NULL;
-        dev->pending_len = 0;
-        SetEvent(dev->ov_done_event);
-        if (ev) SetEvent(ev);
-    }
-    LeaveCriticalSection(&dev->io_cs);
-}
-
 static BOOL WINAPI hook_CancelIo(HANDLE h) {
-    ds4_device_t *dev = find_device(h);
+    HOLD_DEVICE(dev, h);
     if (dev) {
         cancel_pending_ov(dev, NULL);
         return TRUE;
@@ -1163,7 +1345,7 @@ static BOOL WINAPI hook_CancelIo(HANDLE h) {
 }
 
 static BOOL WINAPI hook_CancelIoEx(HANDLE h, LPOVERLAPPED ov) {
-    ds4_device_t *dev = find_device(h);
+    HOLD_DEVICE(dev, h);
     if (dev) {
         cancel_pending_ov(dev, ov);
         return TRUE;
@@ -1172,7 +1354,12 @@ static BOOL WINAPI hook_CancelIoEx(HANDLE h, LPOVERLAPPED ov) {
 }
 
 static BOOL WINAPI hook_CloseHandle(HANDLE h) {
-    if (g_active_count > 0 && find_device(h) != NULL) {
+    bool ours;
+    {
+        HOLD_DEVICE(dev, h);
+        ours = dev != NULL && !dev->quiet;       /* only for the log */
+    }
+    if (ours) {
         void *ret = __builtin_return_address(0);
         HMODULE owner = NULL;
         WCHAR modname[MAX_PATH] = {0};
@@ -1187,6 +1374,331 @@ static BOOL WINAPI hook_CloseHandle(HANDLE h) {
     }
     untrack_ds4_handle(h);
     return orig_CloseHandle(h);
+}
+
+/* ---- Raw Input of a DualSense in disguise ----
+ * Rewired (many Unity games) finds the pad in the HID list, but reads it through Raw Input, which has its
+ * own names, ids and reports. All of them must tell the same story. Such games ask Windows about the
+ * connection, not us, so the reports keep the Bluetooth form and size: DualSense 0x31 -> DualShock 4 0x11. */
+typedef UINT (WINAPI *PFN_GetRawInputDeviceInfo)(HANDLE, UINT, LPVOID, PUINT);
+typedef UINT (WINAPI *PFN_GetRawInputData)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+typedef UINT (WINAPI *PFN_GetRawInputBuffer)(PRAWINPUT, PUINT, UINT);
+
+static PFN_GetRawInputDeviceInfo orig_GetRawInputDeviceInfoW, orig_GetRawInputDeviceInfoA;
+static PFN_GetRawInputData       orig_GetRawInputData;
+static PFN_GetRawInputBuffer     orig_GetRawInputBuffer;
+
+#define DS4_BT_REPORT_LEN 547                         /* what Windows reports for a DualShock 4 on Bluetooth */
+
+typedef struct {
+    HANDLE      dev;
+    stick_fix_t sticks;
+    bool        has_last;
+    uint8_t     last_in[DS4_BT_INPUT_FULL_LEN], last_out[DS4_BT_INPUT_FULL_LEN];   /* a game may fetch a report twice */
+} raw_pad_t;
+
+static SRWLOCK   g_raw_lock = SRWLOCK_INIT;
+static raw_pad_t g_raw_pads[4];
+static int       g_raw_next;
+
+static USHORT raw_sony_pid(HANDLE dev) {
+    RID_DEVICE_INFO info;
+    UINT n = sizeof(info);
+    ZeroMemory(&info, sizeof(info));
+    info.cbSize = sizeof(info);
+    UINT got = orig_GetRawInputDeviceInfoW(dev, RIDI_DEVICEINFO, &info, &n);
+    if (got == 0 || got == (UINT)-1 || info.dwType != RIM_TYPEHID ||
+        !sony_is_vid_pid((uint16_t)info.hid.dwVendorId, (uint16_t)info.hid.dwProductId)) return 0;
+    return (USHORT)info.hid.dwProductId;
+}
+
+/* The name the HID list shows for this device. false: not a pad on Bluetooth. */
+static bool raw_spoofed_name(HANDLE dev, WCHAR out[512]) {
+    WCHAR real[512];
+    UINT n = 512, got = orig_GetRawInputDeviceInfoW(dev, RIDI_DEVICENAME, real, &n);
+    if (got == 0 || got == (UINT)-1) return false;
+    real[511] = 0;
+    return register_spoof_path_w(real, out, 512);
+}
+
+static UINT raw_device_info(HANDLE dev, UINT cmd, LPVOID data, PUINT size, bool wide) {
+    UINT got = (wide ? orig_GetRawInputDeviceInfoW : orig_GetRawInputDeviceInfoA)(dev, cmd, data, size);
+    if (!data || got == 0 || got == (UINT)-1 || (cmd != RIDI_DEVICENAME && cmd != RIDI_DEVICEINFO)) return got;
+    DWORD err = GetLastError();
+    WCHAR name[512];
+    USHORT pid = raw_sony_pid(dev);                     /* a real DualShock 4 needs the matching name too */
+    if (pid && raw_spoofed_name(dev, name)) {
+        bool ds5 = ds5_is_vid_pid(DS4_VID, pid);
+        if (cmd == RIDI_DEVICEINFO) {
+            if (ds5) ((RID_DEVICE_INFO *)data)->hid.dwProductId = mask_pid();
+        } else {                                      /* the spoofed name has the length of the real one */
+            UINT len = (UINT)lstrlenW(name);
+            if (len > got) len = got;
+            for (UINT i = 0; i < len; i++) {
+                if (wide) ((WCHAR *)data)[i] = name[i];
+                else ((char *)data)[i] = (char)name[i];
+            }
+        }
+        static LONG s_logged = 0;
+        if (InterlockedExchange(&s_logged, 1) == 0) ds4_log("Raw Input: %s", ds5 ? "DualSense is presented as DualShock 4" : "DualShock 4 is named as in the HID list");
+    }
+    SetLastError(err);
+    return got;
+}
+
+static UINT WINAPI hook_GetRawInputDeviceInfoW(HANDLE dev, UINT cmd, LPVOID data, PUINT size) {
+    return raw_device_info(dev, cmd, data, size, true);
+}
+
+static UINT WINAPI hook_GetRawInputDeviceInfoA(HANDLE dev, UINT cmd, LPVOID data, PUINT size) {
+    return raw_device_info(dev, cmd, data, size, false);
+}
+
+/* Corrects the sticks of a report and, with to_ds4, turns a DualSense report into one of a DualShock 4. */
+static void raw_report_fix(HANDLE dev, uint8_t *rep, bool ds5, bool to_ds4) {
+    uint8_t usb[DS4_USB_INPUT_LEN];
+    bool full = rep[0] == (ds5 ? DS5_REPORT_BT_INPUT_FULL : DS4_REPORT_BT_INPUT_FULL);
+    if (!full && rep[0] != DS4_REPORT_USB_INPUT) return;
+    if (!(ds5 ? ds5_bt_input_to_usb : ds4_bt_input_to_usb)(rep, DS4_BT_INPUT_FULL_LEN, usb)) return;
+
+    AcquireSRWLockExclusive(&g_raw_lock);
+    raw_pad_t *pad = NULL;
+    for (int i = 0; i < 4 && !pad; i++) if (g_raw_pads[i].dev == dev) pad = &g_raw_pads[i];
+    if (!pad) {
+        pad = &g_raw_pads[g_raw_next];
+        g_raw_next = (g_raw_next + 1) % 4;
+        ZeroMemory(pad, sizeof(*pad));
+        pad->dev = dev;
+        ds4_log("Raw Input: first report of the %s, id=0x%02X%s, stick correction %s", ds5 ? "DualSense" : "DualShock 4",
+                rep[0], to_ds4 ? " -> 0x11" : "", g_cfg.stick_fix ? "on" : "off");
+    }
+    if (!pad->has_last || memcmp(pad->last_in, rep, DS4_BT_INPUT_FULL_LEN) != 0) {
+        memcpy(pad->last_in, rep, DS4_BT_INPUT_FULL_LEN);
+        stick_fix_apply(&pad->sticks, usb, ds5, full);
+        if (to_ds4) {
+            ds5_input_to_ds4(usb, full, usb);
+            ds4_usb_input_to_bt(usb, pad->last_out);
+        } else {                                      /* only the four stick bytes and the checksum change */
+            uint8_t *out = pad->last_out;
+            memcpy(out, rep, DS4_BT_INPUT_FULL_LEN);
+            memcpy(out + (!full ? 1 : ds5 ? 2 : 3), usb + 1, 4);
+            if (full) {
+                uint32_t crc = ds4_crc32_with_seed(DS4_BT_CRC_SEED_INPUT, out, DS4_BT_INPUT_FULL_LEN - 4);
+                memcpy(out + DS4_BT_INPUT_FULL_LEN - 4, &crc, 4);
+            }
+        }
+        pad->has_last = true;
+    }
+    memcpy(rep, pad->last_out, DS4_BT_INPUT_FULL_LEN);
+    ReleaseSRWLockExclusive(&g_raw_lock);
+}
+
+/* Programs in the process that have a raw report taken apart by Windows (HidP_*). Some of them also match its id
+ * with the description of the pad (Rewired in Absolute Drift: 0x11 is not there, so every value was dropped).
+ * They get raw reports in the short form 0x01; the others keep 0x11, which a driver for the pad expects.
+ * Kept per module, because the engine and the input library of one game may differ. Managed code has no module. */
+#define MAX_PARSERS 8
+static HMODULE       g_parsers[MAX_PARSERS];
+static volatile LONG g_parser_count;
+static SRWLOCK       g_parser_lock = SRWLOCK_INIT;
+
+static HMODULE module_at(const void *addr) {
+    HMODULE m = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)addr, &m)) return NULL;
+    return m;
+}
+
+static bool is_parser(const void *caller) {
+    LONG n = InterlockedCompareExchange(&g_parser_count, 0, 0);
+    if (n == 0) return false;
+    DWORD err = GetLastError();
+    HMODULE m = module_at(caller);
+    SetLastError(err);
+    for (LONG i = 0; i < n; i++) if (g_parsers[i] == m) return true;
+    return false;
+}
+
+static void remember_parser(const void *caller) {
+    if (is_parser(caller)) return;
+    DWORD err = GetLastError();
+    HMODULE m = module_at(caller);
+    WCHAR name[MAX_PATH] = L"managed code";
+    if (m) GetModuleFileNameW(m, name, MAX_PATH);
+    AcquireSRWLockExclusive(&g_parser_lock);
+    LONG n = g_parser_count;
+    bool known = n >= MAX_PARSERS;
+    for (LONG i = 0; i < n; i++) known |= g_parsers[i] == m;
+    if (!known) {
+        g_parsers[n] = m;
+        InterlockedExchange(&g_parser_count, n + 1);
+    }
+    ReleaseSRWLockExclusive(&g_parser_lock);
+    if (!known) ds4_log("Raw Input: short reports 0x01 from now on for %ls", name);
+    SetLastError(err);
+}
+
+/* 0x11 -> the report 0x01 the pad itself sends in its simple mode; the length stays. */
+static void raw_report_to_short(uint8_t *rep, size_t size) {
+    uint8_t usb[DS4_USB_INPUT_LEN];
+    if (rep[0] != DS4_REPORT_BT_INPUT_FULL || !ds4_bt_input_to_usb(rep, DS4_BT_INPUT_FULL_LEN, usb)) return;
+    ZeroMemory(rep, size);
+    memcpy(rep, usb, DS4_BT_INPUT_SHORT_LEN);
+    rep[0] = DS4_REPORT_USB_INPUT;
+}
+
+/* room: bytes that are really there. */
+static void raw_input_fix(RAWINPUT *ri, size_t room, bool to_short) {
+    size_t head = offsetof(RAWINPUT, data.hid.bRawData);
+    if (room < head || ri->header.dwType != RIM_TYPEHID || !ri->header.hDevice) return;
+    DWORD size = ri->data.hid.dwSizeHid, count = ri->data.hid.dwCount;
+    if ((size != DS4_BT_INPUT_FULL_LEN && size != DS4_BT_REPORT_LEN) || count > (room - head) / size) return;
+    USHORT pid = raw_sony_pid(ri->header.hDevice);
+    bool ds5 = size == DS4_BT_INPUT_FULL_LEN, to_ds4 = ds5 && g_cfg.ds5_as_ds4 && g_cfg.spoof_device_path;
+    if (!pid || ds5_is_vid_pid(DS4_VID, pid) != ds5) return;
+    for (DWORD i = 0; i < count; i++) {
+        uint8_t *rep = ri->data.hid.bRawData + i * size;
+        if (to_ds4 || g_cfg.stick_fix) raw_report_fix(ri->header.hDevice, rep, ds5, to_ds4);
+        if (to_short) raw_report_to_short(rep, size);
+    }
+}
+
+static UINT WINAPI hook_GetRawInputData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, UINT header) {
+    UINT got = orig_GetRawInputData(h, cmd, data, size, header);
+    if (data && cmd == RID_INPUT && got != (UINT)-1) raw_input_fix((RAWINPUT *)data, got, is_parser(__builtin_return_address(0)));
+    return got;
+}
+
+static UINT WINAPI hook_GetRawInputBuffer(PRAWINPUT data, PUINT size, UINT header) {
+    UINT got = orig_GetRawInputBuffer(data, size, header);
+    if (!data || got == (UINT)-1) return got;
+    bool to_short = is_parser(__builtin_return_address(0));
+    RAWINPUT *ri = data;
+    for (UINT i = 0; i < got; i++) {
+        raw_input_fix(ri, ri->header.dwSize, to_short);
+        ri = (RAWINPUT *)(((uintptr_t)ri + ri->header.dwSize + sizeof(void *) - 1) & ~(uintptr_t)(sizeof(void *) - 1));
+    }
+    return got;
+}
+
+/* Names and ids change only in the DualShock 4 disguise, reports also for the stick correction.
+ * The bridge hides the pad and has a hook of its own. */
+static void *lookup_raw_input(const char *name) {
+    bool disguise = g_cfg.ds5_as_ds4 && g_cfg.spoof_device_path;
+    if ((!disguise && !g_cfg.stick_fix) || g_cfg.xinput_bridge || strncmp(name, "GetRawInput", 11) != 0) return NULL;
+    static LONG s_state = 0;                          /* 1: ready, 2: not available */
+    if (s_state == 0) {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (!u32) return NULL;
+        orig_GetRawInputDeviceInfoW = (PFN_GetRawInputDeviceInfo)ds4_real_proc(u32, "GetRawInputDeviceInfoW");
+        orig_GetRawInputDeviceInfoA = (PFN_GetRawInputDeviceInfo)ds4_real_proc(u32, "GetRawInputDeviceInfoA");
+        orig_GetRawInputData        = (PFN_GetRawInputData)ds4_real_proc(u32, "GetRawInputData");
+        orig_GetRawInputBuffer      = (PFN_GetRawInputBuffer)ds4_real_proc(u32, "GetRawInputBuffer");
+        InterlockedExchange(&s_state, orig_GetRawInputDeviceInfoW && orig_GetRawInputDeviceInfoA &&
+                                      orig_GetRawInputData && orig_GetRawInputBuffer ? 1 : 2);
+    }
+    if (s_state != 1) return NULL;
+    if (disguise && strcmp(name, "GetRawInputDeviceInfoW") == 0) return (void *)hook_GetRawInputDeviceInfoW;
+    if (disguise && strcmp(name, "GetRawInputDeviceInfoA") == 0) return (void *)hook_GetRawInputDeviceInfoA;
+    if (strcmp(name, "GetRawInputData") == 0)        return (void *)hook_GetRawInputData;
+    if (strcmp(name, "GetRawInputBuffer") == 0)      return (void *)hook_GetRawInputBuffer;
+    return NULL;
+}
+
+/* ---- Reports taken apart by Windows (HidP_*) ----
+ * A game without a driver of its own for the pad lets Windows find the sticks and buttons in a report. Over
+ * Bluetooth the pad describes them only in its short report 0x01, not in the full 0x11 / 0x31 we switch it to
+ * and not in the 64-byte USB form we hand out: Absolute Drift saw the pad, but no input. So these functions
+ * get the short report. For both pads it is laid out like the start of the USB report of a DualShock 4. */
+typedef LONG (WINAPI *PFN_HidP_GetData)(int, PVOID, PULONG, PVOID, PCHAR, ULONG);
+typedef LONG (WINAPI *PFN_HidP_GetUsages)(int, USHORT, USHORT, PUSHORT, PULONG, PVOID, PCHAR, ULONG);
+typedef LONG (WINAPI *PFN_HidP_GetUsagesEx)(int, USHORT, PVOID, PULONG, PVOID, PCHAR, ULONG);
+typedef LONG (WINAPI *PFN_HidP_GetUsageValue)(int, USHORT, USHORT, USHORT, PVOID, PVOID, PCHAR, ULONG);
+
+static PFN_HidP_GetData       orig_HidP_GetData;
+static PFN_HidP_GetUsages     orig_HidP_GetUsages;
+static PFN_HidP_GetUsagesEx   orig_HidP_GetUsagesEx;
+static PFN_HidP_GetUsageValue orig_HidP_GetUsageValue, orig_HidP_GetScaledUsageValue;
+
+
+static void short_report(int type, PVOID pp, PCHAR *report, ULONG *len, uint8_t tmp[DS4_BT_REPORT_LEN], const void *caller) {
+    const uint8_t *rep = (const uint8_t *)*report;
+    DS4_HIDP_CAPS caps;
+    if (type != 0 /* HidP_Input */ || !rep || *len < DS4_BT_INPUT_SHORT_LEN || !orig_HidP_GetCaps) return;
+    if (rep[0] != DS4_REPORT_USB_INPUT && rep[0] != DS4_REPORT_BT_INPUT_FULL && rep[0] != DS5_REPORT_BT_INPUT_FULL) return;
+    if (orig_HidP_GetCaps(pp, &caps) != DS4_HIDP_STATUS_SUCCESS || caps.UsagePage != 0x01 || caps.Usage != 0x05) return;
+    bool ds5 = caps.InputReportByteLength == DS4_BT_INPUT_FULL_LEN && caps.OutputReportByteLength == DS4_BT_REPORT_LEN;
+    bool ds4 = caps.InputReportByteLength == DS4_BT_REPORT_LEN && caps.OutputReportByteLength == DS4_BT_REPORT_LEN;
+    if (!ds5 && !ds4) return;                        /* not a Sony pad on Bluetooth */
+
+    uint8_t usb[DS4_USB_INPUT_LEN];
+    if (rep[0] == DS4_REPORT_BT_INPUT_FULL) {        /* DualShock 4, real or a DualSense in disguise */
+        if (*len < DS4_BT_INPUT_FULL_LEN || !ds4_bt_input_to_usb(rep, *len, usb)) return;
+    } else if (rep[0] == DS5_REPORT_BT_INPUT_FULL) {
+        if (*len < DS4_BT_INPUT_FULL_LEN || !ds5_bt_input_to_usb(rep, *len, usb)) return;
+        ds5_input_to_ds4(usb, true, usb);
+    } else {
+        if (*len == caps.InputReportByteLength) return;                /* the pad's own short report */
+        memcpy(usb, rep, DS4_BT_INPUT_SHORT_LEN);
+    }
+    if (rep[0] != DS4_REPORT_USB_INPUT) remember_parser(caller);
+    ZeroMemory(tmp, caps.InputReportByteLength);
+    memcpy(tmp, usb, DS4_BT_INPUT_SHORT_LEN);
+    tmp[0] = DS4_REPORT_USB_INPUT;
+    *report = (PCHAR)tmp;
+    *len = caps.InputReportByteLength;
+    static LONG s_logged = 0;
+    if (InterlockedExchange(&s_logged, 1) == 0) ds4_log("Windows takes the reports apart for the game: 0x%02X -> short 0x01", rep[0]);
+}
+
+static LONG WINAPI hook_HidP_GetData(int type, PVOID data, PULONG n, PVOID pp, PCHAR report, ULONG len) {
+    uint8_t tmp[DS4_BT_REPORT_LEN];
+    short_report(type, pp, &report, &len, tmp, __builtin_return_address(0));
+    return orig_HidP_GetData(type, data, n, pp, report, len);
+}
+
+static LONG WINAPI hook_HidP_GetUsages(int type, USHORT page, USHORT link, PUSHORT list, PULONG n, PVOID pp, PCHAR report, ULONG len) {
+    uint8_t tmp[DS4_BT_REPORT_LEN];
+    short_report(type, pp, &report, &len, tmp, __builtin_return_address(0));
+    return orig_HidP_GetUsages(type, page, link, list, n, pp, report, len);
+}
+
+static LONG WINAPI hook_HidP_GetUsagesEx(int type, USHORT link, PVOID list, PULONG n, PVOID pp, PCHAR report, ULONG len) {
+    uint8_t tmp[DS4_BT_REPORT_LEN];
+    short_report(type, pp, &report, &len, tmp, __builtin_return_address(0));
+    return orig_HidP_GetUsagesEx(type, link, list, n, pp, report, len);
+}
+
+static LONG WINAPI hook_HidP_GetUsageValue(int type, USHORT page, USHORT link, USHORT usage, PVOID value, PVOID pp, PCHAR report, ULONG len) {
+    uint8_t tmp[DS4_BT_REPORT_LEN];
+    short_report(type, pp, &report, &len, tmp, __builtin_return_address(0));
+    return orig_HidP_GetUsageValue(type, page, link, usage, value, pp, report, len);
+}
+
+static LONG WINAPI hook_HidP_GetScaledUsageValue(int type, USHORT page, USHORT link, USHORT usage, PVOID value, PVOID pp, PCHAR report, ULONG len) {
+    uint8_t tmp[DS4_BT_REPORT_LEN];
+    short_report(type, pp, &report, &len, tmp, __builtin_return_address(0));
+    return orig_HidP_GetScaledUsageValue(type, page, link, usage, value, pp, report, len);
+}
+
+/* Like the Raw Input hooks: only in the DualShock 4 disguise. */
+static void *lookup_hid_parser(const char *name) {
+    static const struct { const char *name; void *hook; void **orig; } k_hooks[] = {
+        { "HidP_GetData",             (void *)hook_HidP_GetData,             (void **)&orig_HidP_GetData },
+        { "HidP_GetUsages",           (void *)hook_HidP_GetUsages,           (void **)&orig_HidP_GetUsages },
+        { "HidP_GetUsagesEx",         (void *)hook_HidP_GetUsagesEx,         (void **)&orig_HidP_GetUsagesEx },
+        { "HidP_GetUsageValue",       (void *)hook_HidP_GetUsageValue,       (void **)&orig_HidP_GetUsageValue },
+        { "HidP_GetScaledUsageValue", (void *)hook_HidP_GetScaledUsageValue, (void **)&orig_HidP_GetScaledUsageValue },
+    };
+    if (!g_cfg.ds5_as_ds4 || !g_cfg.spoof_device_path || g_cfg.xinput_bridge || strncmp(name, "HidP_Get", 8) != 0) return NULL;
+    for (size_t i = 0; i < sizeof(k_hooks) / sizeof(k_hooks[0]); i++) {
+        if (strcmp(name, k_hooks[i].name) != 0) continue;
+        HMODULE hid = GetModuleHandleW(L"hid.dll");
+        if (!*k_hooks[i].orig && hid) *k_hooks[i].orig = (void *)ds4_real_proc(hid, name);
+        if (!orig_HidP_GetCaps) ensure_hid_orig();
+        return *k_hooks[i].orig ? k_hooks[i].hook : NULL;
+    }
+    return NULL;
 }
 
 /* ---- Hook lookup table ---- */
@@ -1239,12 +1751,27 @@ static void *lookup_hook(const char *name) {
             return g_hook_table[i].hook_fn;
         }
     }
-    return ds4_bridge_lookup(name);
+    void *raw = lookup_raw_input(name);
+    if (!raw) raw = lookup_hid_parser(name);
+    return raw ? raw : ds4_bridge_lookup(name);
+}
+
+static void *lookup_xinput(HMODULE mod, LPCSTR proc_name, FARPROC real) {
+    bool by_name = (uintptr_t)proc_name > 0xFFFF;
+    if (!g_cfg.xinput_bridge || (by_name && strncmp(proc_name, "XInput", 6) != 0)) return NULL;
+    char path[MAX_PATH];
+    DWORD saved_err = GetLastError(), n = GetModuleFileNameA(mod, path, MAX_PATH);
+    SetLastError(saved_err);
+    if (!n || n >= MAX_PATH) return NULL;
+    const char *base = strrchr(path, '\\');
+    return ds4_bridge_xinput(base ? base + 1 : path, by_name ? proc_name : NULL, by_name ? 0 : (WORD)(uintptr_t)proc_name, (void *)real);
 }
 
 static FARPROC WINAPI hook_GetProcAddress(HMODULE mod, LPCSTR proc_name) {
     FARPROC real = orig_GetProcAddress(mod, proc_name);
     if (!real) return NULL;
+    void *xi = lookup_xinput(mod, proc_name, real);
+    if (xi) return (FARPROC)xi;
     void *hk = lookup_hook(proc_name);
     if (hk) {
         if (strcmp(proc_name, "HidD_GetAttributes") == 0 && !orig_HidD_GetAttributes) orig_HidD_GetAttributes = (PFN_HidD_GetAttributes)real;
@@ -1311,6 +1838,25 @@ static bool is_clr_module(HMODULE mod) {
     return mod == GetModuleHandleW(L"clr.dll") || mod == GetModuleHandleW(L"mscorwks.dll");
 }
 
+bool ds4_is_our_code(const void *p) {
+    HMODULE m = NULL;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              (LPCWSTR)p, &m) && m == g_self_module;
+}
+
+/* A system function for our own use, never one of our hooks. Our import of GetProcAddress cannot be
+ * trusted for that: overlays rewrite the imports of every module with a wrapper around the function
+ * they found in the game, and in the game that is hook_GetProcAddress. orig_GetProcAddress was taken
+ * in DllMain, before any of them. */
+FARPROC ds4_real_proc(HMODULE mod, const char *name) {
+    FARPROC p = orig_GetProcAddress ? orig_GetProcAddress(mod, name) : GetProcAddress(mod, name);
+    if (p && ds4_is_our_code((const void *)p)) {
+        ds4_log("%s leads back into this DLL", name);
+        return NULL;
+    }
+    return p;
+}
+
 void ds4_hooks_patch_module(HMODULE mod) {
     if (!mod || mod == g_self_module) return;
 
@@ -1340,14 +1886,19 @@ void ds4_hooks_patch_module(HMODULE mod) {
         PIMAGE_THUNK_DATA iat_t  = (PIMAGE_THUNK_DATA)(base + imp->FirstThunk);
 
         for (; orig_t->u1.AddressOfData; orig_t++, iat_t++) {
-            if (IMAGE_SNAP_BY_ORDINAL(orig_t->u1.Ordinal)) continue;
-            PIMAGE_IMPORT_BY_NAME ibn = (PIMAGE_IMPORT_BY_NAME)(base + orig_t->u1.AddressOfData);
-            const char *fn = (const char *)ibn->Name;
-            void *hk = lookup_hook(fn);
+            void **slot = (void **)&iat_t->u1.Function;
+            const char *dll = (const char *)(base + imp->Name), *fn = "";
+            void *hk;
+            if (IMAGE_SNAP_BY_ORDINAL(orig_t->u1.Ordinal)) {
+                hk = gpa_only ? NULL : ds4_bridge_xinput(dll, NULL, (WORD)IMAGE_ORDINAL(orig_t->u1.Ordinal), *slot);
+            } else {
+                fn = (const char *)((PIMAGE_IMPORT_BY_NAME)(base + orig_t->u1.AddressOfData))->Name;
+                hk = lookup_hook(fn);
+                if (!hk && !gpa_only) hk = ds4_bridge_xinput(dll, fn, 0, *slot);
+            }
             if (!hk) continue;
             if (gpa_only && strcmp(fn, "GetProcAddress") != 0) continue;
 
-            void **slot = (void **)&iat_t->u1.Function;
             if (*slot == hk) continue;
 
             /* Capture real target if not already resolved */

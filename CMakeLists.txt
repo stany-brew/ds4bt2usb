@@ -8,6 +8,9 @@ foreach(PROXY winmm version dinput8 dsound winhttp xinput1_3 xinput1_4)
         dllmain.c
         hooks.c
         xinput_bridge.c
+        stick_fix.c
+        stick_filter.c
+        report_clock.c
         ds4_protocol.c
         proxies/${PROXY}_proxy.c
         proxies/${PROXY}_stubs.S
@@ -29,12 +32,25 @@ add_executable(test_protocol
 add_executable(ds4bt2usb-setup
     setup.c
     setup_gui.c
+    setup_sticks.c
     game_detect.c
+    ds4_protocol.c
+    pad_reader.c
+    report_clock.c
+    stick_report.c
+    stick_analysis.c
+    stick_filter.c
     setup.rc
 )
-target_link_libraries(ds4bt2usb-setup PRIVATE comctl32 comdlg32 shell32 advapi32 user32 gdi32)
+target_link_libraries(ds4bt2usb-setup PRIVATE comctl32 comdlg32 shell32 advapi32 user32 gdi32 hid setupapi)
 
 add_executable(test_detect
     test_detect.c
     game_detect.c
+)
+
+add_executable(test_stick_filter
+    test_stick_filter.c
+    stick_filter.c
+    stick_analysis.c
 )

@@ -162,7 +162,72 @@ static void test_ds5_output_usb02_to_bt31(void) {
     printf("[OK] DS5 USB 0x02 -> BT 0x31 output translation (incl. f0=0x01->0x03)\n");
 }
 
+static void test_ds5_as_ds4_input(void) {
+    uint8_t ds5[DS4_USB_INPUT_LEN] = { 0x01, 10, 20, 30, 40, 0xAA, 0xBB, 0x45 }, ds4[DS4_USB_INPUT_LEN];
+    ds5[8] = 0x28;                                      /* Cross, d-pad neutral */
+    ds5[9] = 0x21;                                      /* L1 + Options */
+    ds5[10] = 0x07;                                     /* PS + touchpad + mute */
+    for (int i = 0; i < 12; i++) ds5[16 + i] = (uint8_t)(0x50 + i);
+    ds5[28] = 0x00; ds5[29] = 0x10; ds5[30] = 0x02;     /* 0x21000 / 16 = 0x2100 */
+    ds5[33] = 0x05; ds5[34] = 0x7F; ds5[35] = 0x77; ds5[36] = 0x43;   /* x = 0x77F, y = 0x437 = 1079 */
+    ds5[37] = 0x80;
+    ds5[53] = 0x15;                                     /* charging, 50 % */
+    ds5_input_to_ds4(ds5, true, ds4);
+    assert(ds4[0] == 0x01 && ds4[1] == 10 && ds4[2] == 20 && ds4[3] == 30 && ds4[4] == 40);
+    assert(ds4[5] == 0x28 && ds4[6] == 0x21 && (ds4[7] & 3) == 3 && ds4[7] >> 2 == 0x05);
+    assert(ds4[8] == 0xAA && ds4[9] == 0xBB);
+    assert(ds4[10] == 0x00 && ds4[11] == 0x21);
+    assert(memcmp(ds4 + 13, ds5 + 16, 12) == 0);
+    assert(ds4[30] == 0x15 && ds4[33] == 1);
+    assert(ds4[35] == 0x05 && ds4[36] == 0x7F && (ds4[37] & 0x0F) == 0x07);
+    assert(((ds4[37] >> 4) | ds4[38] << 4) == 941);     /* bottom edge stays the bottom edge */
+    assert(ds4[39] & 0x80);
+    ds5[53] = 0x0A;
+    ds5_input_to_ds4(ds5, true, ds5);                   /* in place, on battery */
+    assert(ds5[1] == 10 && ds5[5] == 0x28 && ds5[8] == 0xAA && ds5[30] == 0x08);
+
+    uint8_t small[DS4_USB_INPUT_LEN] = { 0x01, 1, 2, 3, 4, 0x18, 0x02, 0x01, 0x11, 0x22 };
+    ds5_input_to_ds4(small, false, small);              /* the short report already has the DS4 layout */
+    assert(small[4] == 4 && small[5] == 0x18 && small[6] == 0x02 && small[7] == 0x01 && small[8] == 0x11 && small[9] == 0x22);
+    assert(small[35] == 0x80 && small[39] == 0x80);
+    printf("[OK] DualSense input shown as DualShock 4\n");
+}
+
+static void test_ds5_as_ds4_output(void) {
+    uint8_t ds4[DS4_USB_OUTPUT_LEN] = { 0x05, 0x03, 0, 0, 0x40, 0x80, 1, 2, 3 }, ds5[DS5_USB_OUTPUT_LEN], bt[DS4_BT_OUTPUT_LEN];
+    assert(ds4_output_to_ds5(ds4, sizeof(ds4), ds5));
+    assert(ds5[0] == 0x02 && (ds5[1] & 0x03) == 0x03 && ds5[2] == 0x04 && ds5[3] == 0x40 && ds5[4] == 0x80);
+    assert(ds5_usb_output_to_bt(ds5, sizeof(ds5), 0, bt));
+    assert(bt[0] == 0x31 && bt[5] == 0x40 && bt[6] == 0x80 && bt[47] == 1 && bt[48] == 2 && bt[49] == 3);
+    assert(ds4_verify_bt_crc(DS4_BT_CRC_SEED_OUTPUT, bt, sizeof(bt)));
+    ds4[1] = 0x02; ds4[4] = ds4[5] = 0;                 /* light only: rumble must not be touched */
+    assert(ds4_output_to_ds5(ds4, sizeof(ds4), ds5) && ds5[1] == 0 && ds5[2] == 0x04);
+    ds4[0] = 0x02;
+    assert(!ds4_output_to_ds5(ds4, sizeof(ds4), ds5));
+
+    /* The same commands from a game that knows the pad is on Bluetooth. */
+    uint8_t bt4[DS4_BT_OUTPUT_LEN] = { 0x11, 0x80, 0, 0xFF, 0, 0, 0x40, 0x80, 1, 2, 3 };
+    assert(ds4_bt_output_to_usb(bt4, sizeof(bt4), ds4) && ds4[0] == 0x05 && ds4_output_to_ds5(ds4, sizeof(ds4), ds5));
+    assert(ds5[3] == 0x40 && ds5[4] == 0x80 && ds5[45] == 1 && ds5[46] == 2 && ds5[47] == 3);
+    assert(!ds4_bt_output_to_usb(ds4, sizeof(ds4), ds4));
+
+    uint8_t in[DS4_USB_INPUT_LEN], back[DS4_USB_INPUT_LEN], bt_in[DS4_BT_INPUT_FULL_LEN];
+    for (int i = 0; i < DS4_USB_INPUT_LEN; i++) in[i] = (uint8_t)(i + 1);
+    ds4_usb_input_to_bt(in, bt_in);
+    assert(ds4_verify_bt_crc(DS4_BT_CRC_SEED_INPUT, bt_in, sizeof(bt_in)));
+    assert(ds4_bt_input_to_usb(bt_in, sizeof(bt_in), back) && memcmp(in, back, sizeof(in)) == 0);
+
+    uint8_t calib[41] = { 0x05 }, out[DS4_USB_CALIB_LEN];
+    for (int i = 1; i < 41; i++) calib[i] = (uint8_t)i;
+    assert(ds5_calib_to_ds4(calib, sizeof(calib), out));
+    assert(out[0] == 0x02 && out[1] == 1 && out[34] == 34 && out[35] == 0);
+    assert(ds4_firmware_report[0] == 0xA3 && ds4_firmware_report[35] == 0x08 && ds4_firmware_report[36] == 0xB4);
+    printf("[OK] DualShock 4 output and features for a DualSense\n");
+}
+
 int main(void) {
+    test_ds5_as_ds4_input();
+    test_ds5_as_ds4_output();
     test_crc32();
     test_input_bt11_to_usb01();
     test_input_bt01_to_usb01();

@@ -2,11 +2,13 @@
 
 **Drop-in Windows x64 proxy DLLs that let PC games with native wired DualShock 4 or DualSense (USB) support use the same controller over Bluetooth — with zero background apps, no virtual drivers, and no Steam Input.**
 
-*[Русская документация](README.ru.md)*
+*[Русская документация](README.ru.md)* · *[Changelog](CHANGELOG.md)*
 
 Tested live on **Sifu** (`libScePad.dll` + `winmm.dll`): lightbar, analog sticks, buttons, rumble, and IMU calibration work directly over Bluetooth as if the controller were plugged in via USB.
 
 Tested live on **Transistor** (`xinput1_4.dll` + `XInputBridge=1`) with both DualShock 4 and DualSense over Bluetooth, a game with no working native DS4 support: see [XInput Bridge](#xinput-bridge-transistor-example).
+
+Tested live on **Absolute Drift** (`winmm.dll` + `DualSenseAsDualShock4=1`) with both DualShock 4 and DualSense over Bluetooth, a Unity game that reads the pad through Rewired and Raw Input: see [DualShock 4 Mode](#dualshock-4-mode).
 
 ---
 
@@ -50,8 +52,8 @@ Choose **one** DLL that the target game imports (and that does **not** already e
 | `dinput8.dll` | 6 | Older/mid-gen engines (Capcom, FromSoft, etc.) |
 | `dsound.dll` | 12 | Games importing DirectSound |
 | `winhttp.dll` | 92 | Modern engines and titles importing WinHTTP |
-| `xinput1_3.dll` | 11 (incl. `@100–@103`) | UE3/UE4 and older titles (only if no local `xinput1_3.dll` exists); supports the [XInput bridge](#xinput-bridge-transistor-example) |
-| `xinput1_4.dll` | 14 (incl. `@100–@109`) | Modern Windows 10/11 titles and SDL2 games (Transistor); supports the [XInput bridge](#xinput-bridge-transistor-example) |
+| `xinput1_3.dll` | 11 (incl. `@100–@103`) | UE3/UE4 and older titles (only if no local `xinput1_3.dll` exists) |
+| `xinput1_4.dll` | 14 (incl. `@100–@109`) | Modern Windows 10/11 titles and SDL2 games (Transistor) |
 
 ---
 
@@ -59,15 +61,17 @@ Choose **one** DLL that the target game imports (and that does **not** already e
 
 Unpack the whole archive into one folder and run `ds4bt2usb-setup.exe`. It finds installed Steam, Epic, and GOG games, works out which proxy DLL each one loads, and offers to copy it into the right folder. Nothing is installed until you agree.
 
-1. Select a game in the list and press **Install**. If the game is not in the list, press **Choose .exe...**: the program checks the file, suggests a DLL, and remembers the game for next time.
-2. Press **Test**: it starts the game and watches the log until pad input shows up.
-3. If the DLL did not load, press **Another DLL**. If it loaded but the game does not see the pad, try the **[XInput bridge](#xinput-bridge-transistor-example)**.
+1. Select a game in the list and press **Install**. If the game is not in the list, press **Add game...**: the program checks the file, suggests a DLL, and remembers the game for next time.
+2. Press **Start game**: it starts the game and watches the log until pad input shows up.
+3. If the DLL did not load, press **Another DLL**. If it loaded but the game does not see the pad, try the **[XInput bridge](#xinput-bridge-transistor-example)**. The same button turns the bridge off again and brings the usual DLL back.
+4. If the game knows only the DualShock 4, press **DualShock 4 mode**: see [below](#dualshock-4-mode).
+5. If the sticks are worn, press **Stick correction**: see [Stick Correction](#stick-correction).
 
-**Remove** deletes our DLL, INI, and log from the game folder.
+**Remove** deletes our DLL, INI, and logs from the game folder.
 
-The same works from the command line: `ds4bt2usb-setup scan`, `install "D:\Games\Sifu"`, `test Sifu`, `status`, `next Sifu`, `bridge Sifu`, `uninstall Sifu`, `install-all` (every game with native PlayStation pad support). `help` prints the list.
+The same works from the command line: `ds4bt2usb-setup scan`, `install "D:\Games\Sifu"`, `test Sifu`, `status`, `next Sifu`, `bridge Sifu`, `bridge Sifu off`, `ds4 Sifu`, `ds4 Sifu off`, `sticks test`, `uninstall Sifu`, `install-all` (every game with native PlayStation pad support). `help` prints the list.
 
-How it decides: it reads the import tables of the game `.exe` and its DLLs, looks for `libScePad`, HID, and XInput use, and checks that our DLL exports everything the game needs. Nothing is executed during the scan. This is a good guess, not a guarantee, which is what **Test** and **Another DLL** are for.
+How it decides: it reads the import tables of the game `.exe` and its DLLs, looks for `libScePad`, HID, and XInput use, and checks that our DLL exports everything the game needs. Nothing is executed during the scan. This is a good guess, not a guarantee, which is what **Start game** and **Another DLL** are for.
 
 What it does not do:
 
@@ -83,7 +87,7 @@ What it does not do:
 2. Copy both files into the folder containing the **actual game binary** — for Unreal Engine games this is usually `<Game>\Binaries\Win64\`, not the root launcher folder.
 3. Pair and connect your DualShock 4 or DualSense via Bluetooth, then launch the game.
 4. With `SetInitialLed=1`, the lightbar flashes cyan (`30, 180, 255`) when the proxy attaches to the controller, then switches to whatever color the game sets.
-5. Check `ds4bt2usb.log` next to the `.exe` if anything goes wrong (`EnableLog=1`).
+5. Check `ds4bt2usb.log` next to the `.exe` if anything goes wrong (`EnableLog=1`). The log of the previous run is kept as `ds4bt2usb-prev.log`.
 
 ---
 
@@ -99,7 +103,44 @@ What it does not do:
 | `LedR` / `LedG` / `LedB` | `30` / `180` / `255` | Initial lightbar color (`0–255`). |
 | `VerifyCrc` | `0` | Verify CRC-32 on incoming BT `0x11` packets (`0` is safer on Windows BT stacks). |
 | `HookLoadedModules` | `1` | Patch dynamically / delay-loaded DLLs (e.g., `libScePad.dll`). |
-| `XInputBridge` | `0` | `xinput1_3.dll` / `xinput1_4.dll` only: expose the DS4 as XInput controller #1. See [XInput Bridge](#xinput-bridge-transistor-example). |
+| `XInputBridge` | `0` | Expose the DS4 as XInput controller #1. See [XInput Bridge](#xinput-bridge-transistor-example). |
+| `DualSenseAsDualShock4` | `0` | Show a Bluetooth DualSense to the game as a DualShock 4. See [DualShock 4 Mode](#dualshock-4-mode). |
+| `StickFix` | `0` | Correct worn sticks. See [Stick Correction](#stick-correction). |
+| `StickSpikeHoldMs` | `12` | Hold back a sudden jump for this long to see whether it comes back (`0` = off, max `50`). |
+| `StickNoiseWindowMs` / `StickNoiseSmoothMs` | `20` / `7` | Smoothing of a noisy stick: more is steadier but later (`0` = off, max `40` / `50`). |
+| `StickCenterAuto` | `1` | Keep adjusting the resting position. |
+| `StickCenterLX` / `LY` / `RX` / `RY` | `128` | Resting position of each axis (`88–168`, `128` is ideal). |
+| `StickDeadzone` | `6` | Radial deadzone (`0–60`, `127` = full deflection). |
+
+---
+
+## Stick Correction
+
+A software stopgap for worn sticks: drift at rest, trembling, and sudden jumps to the side. It does not repair the stick, but makes it playable until it is repaired. Off by default (`StickFix=0`).
+
+The easy way is the **Stick correction** button in `ds4bt2usb-setup.exe`:
+
+1. Press **Run the test** and follow the steps on the screen. The program records the sticks and fills in suitable settings itself.
+2. Adjust the deadzone and smoothing by hand if you like, then press **Save**: for one game or for all of them.
+3. **Test results** opens the report of the last test with charts (`ds4bt2usb-sticks-test.html`, overwritten by the next test).
+
+What it does:
+
+- **spikes** — a sudden jump is held back for a few milliseconds and dropped if it comes back. A real fast push gets through;
+- **trembling** — a noisy stick is smoothed; a clean signal is passed on without delay;
+- **drift** — the resting position is learned while playing, plus a deadzone around it.
+
+It works for the DualShock 4 and the DualSense over Bluetooth, in every DLL: through HID, Raw Input, and the XInput bridge. Both pads share the settings of a game. On a cable only the XInput bridge corrects the sticks.
+
+---
+
+## DualShock 4 Mode
+
+Some games know the DualShock 4 but not the DualSense. With `DualSenseAsDualShock4=1` (button **DualShock 4 mode**) a DualSense on Bluetooth looks like a DualShock 4 to the game: ids, names, reports, rumble, and lightbar. Adaptive triggers and the microphone button do not exist for the game then.
+
+This mode also covers games that read the pad through Raw Input, such as many Unity games with Rewired (Absolute Drift). **Turn it on for them with a real DualShock 4 as well**: over Bluetooth the pad describes its sticks and buttons only in the short report `0x01`, so Windows finds nothing in the full report `0x11`. In this mode the proxy hands such games the short form.
+
+The XInput bridge replaces this mode: when the bridge is on, the game gets an Xbox controller.
 
 ---
 
@@ -107,14 +148,14 @@ What it does not do:
 
 The default mode targets games that read the DualShock 4 themselves through HID / `libScePad.dll`. Games that only see controllers through XInput or SDL2 cannot be fixed that way: the log is there, the hooks are in place, but no controller shows up.
 
-For those, `xinput1_4.dll` and `xinput1_3.dll` include a bridge (`XInputBridge=1`, off by default). It reads the DS4 (or a DualSense over Bluetooth) over HID and presents it to the game as XInput controller #1, with no drivers or background apps:
+For those, every DLL here includes a bridge (`XInputBridge=1`, off by default). It also works when the game ships its own `xinput1_3.dll`: that file stays, and the game's XInput calls are redirected. It reads the DS4 (or a DualSense over Bluetooth) over HID and presents it to the game as XInput controller #1, with no drivers or background apps:
 
 - works in both full (`0x11`) and short (`0x01`) Bluetooth report modes;
 - supports sticks, triggers, buttons (including PS), rumble, and hot-plugging;
 - real XInput controllers stay available, shifted by one slot;
 - hides the DirectInput duplicate of the pad from SDL2, and reports the DS4 GUID to games that choose button glyphs by GUID, so they show PlayStation glyphs.
 
-The touchpad and gyro are not available through the bridge: XInput has no equivalent.
+If the game can also read the pad itself, the bridge hides the pad from it, so that presses do not arrive twice. The touchpad and gyro are not available through the bridge: XInput has no equivalent.
 
 ### Transistor step by step
 
@@ -145,7 +186,7 @@ Why this DLL: the game ships `libScePad_x64.dll`, and `MonoGame.Framework.Window
 | In the log | What to do |
 | :--- | :--- |
 | No log at all | The DLL was not loaded: it is not next to the game's `.exe`, the game is 32-bit (the DLLs are 64-bit only), or it does not use XInput |
-| No `XInput bridge enabled` | `XInputBridge=1` is not set, the INI is not next to the `.exe`, or a different DLL is in use |
+| No `XInput bridge enabled` | `XInputBridge=1` is not set, the INI is not next to the `.exe`, or an older DLL is in use |
 | `Bridge: no usable Sony pad` | The controller is not connected over Bluetooth, or another program (e.g. HidHide) hides it |
 | `found but cannot be opened, err=...` | The controller is in use: close DS4Windows and similar programs |
 | Pad opened, but nothing happens in the game | The game may not use XInput: set `XInputBridge=0` and try another DLL |
@@ -166,7 +207,7 @@ Run `build.bat` inside the repository root:
 build.bat
 ```
 
-This builds all 7 proxy DLLs and `ds4bt2usb-setup.exe` into `dist\`, copies `ds4bt2usb.ini` there, and runs the unit tests: `test_protocol.exe` (`CRC-32`, input/output translation, gyro calibration reordering) and `test_detect.exe` (game detection).
+This builds all 7 proxy DLLs and `ds4bt2usb-setup.exe` into `dist\`, copies `ds4bt2usb.ini` there, and runs the unit tests: `test_protocol.exe` (`CRC-32`, input/output translation, gyro calibration reordering), `test_stick_filter.exe` (stick correction), and `test_detect.exe` (game detection).
 
 A `CMakeLists.txt` is also included. To generate proxy stubs for additional system DLLs, use `gen_proxies.ps1`.
 
@@ -180,17 +221,26 @@ ds4bt2usb/
 ├── ds4_proxy.h           # Shared proxy/config interface
 ├── dllmain.c             # DllMain entry point, INI config loader, logger
 ├── hooks.c               # IAT patcher, DLL load notifier, HID/SetupAPI/File I/O hooks
-├── xinput_bridge.c       # DS4 -> XInput bridge (xinput1_3 / xinput1_4 only)
+├── xinput_bridge.c       # DS4 -> XInput bridge (works from every DLL)
+├── stick_fix.h / .c      # Applies the stick correction to reports on their way to the game
+├── stick_filter.h / .c   # The filter: spikes, trembling, drift, deadzone (no Windows API)
+├── report_clock.h / .c   # Time of a report from the pad's own clock
 ├── setup.h / .c          # ds4bt2usb-setup: finds games, installs and checks the DLLs
 ├── setup_gui.c           # Its window (setup.rc / setup.manifest: resources)
+├── setup_sticks.c        # Its stick correction window and the stick test
+├── pad_reader.h / .c     # Reads the pad for the test
+├── stick_analysis.h / .c # Picks the settings from a recording
+├── stick_report.h / .c   # Writes the test report (report.html: its template)
 ├── game_detect.h / .c    # PE parsing and the choice of a DLL (no Windows API)
 ├── proxies/              # Generated .def, _proxy.c, and x64 _stubs.S for all 7 DLLs
 ├── gen_proxies.ps1       # PowerShell generator for System32 proxy wrappers
 ├── test_protocol.c       # Unit tests for report translation & CRC-32
 ├── test_detect.c         # Unit tests for game detection
+├── test_stick_filter.c   # Unit tests for the stick correction
 ├── build.bat             # One-click MinGW-w64 build & test script
 ├── CMakeLists.txt        # CMake build definition
 ├── ds4bt2usb.ini         # Default configuration file
+├── CHANGELOG.md          # What changed in each version
 ├── README.md             # English documentation
 └── README.ru.md          # Russian documentation
 ```
@@ -219,7 +269,7 @@ Limitations:
 ## Limitations & Warnings
 
 - **Do not use in online games with anti-cheat** (EAC, BattlEye, Vanguard, etc.). Dropping custom system DLL proxies into an anti-cheat-protected folder can block launch or trigger a ban.
-- **XInput-only games need the [XInput bridge](#xinput-bridge-transistor-example)**, which exists only in `xinput1_3.dll` and `xinput1_4.dll`. If a game loads another XInput version (`xinput9_1_0.dll`, etc.), use DS4Windows instead.
-- Enable the bridge only for games without native DS4 support; otherwise the game may see the controller twice.
+- **XInput-only games need the [XInput bridge](#xinput-bridge-transistor-example)**. It works from every DLL and with every XInput version, `xinput9_1_0.dll` included.
+- Enable the bridge only for games that need it: with the bridge on, the game gets an Xbox controller and loses the touchpad, gyro, lightbar control, and adaptive triggers.
 - Games reading DS4 exclusively via `DirectInput8` (bypassing raw `HID.DLL`) are not currently hooked.
 - Licensed under the [MIT License](LICENSE).

@@ -2,6 +2,7 @@
  * checks through ds4bt2usb.log whether it worked. Only copies files, never touches a running game.
  * Without arguments it opens the window from setup_gui.c, with arguments it works as a command. */
 #include "setup.h"
+#include "stick_report.h"
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,9 +14,17 @@
 #define MAX_CLOSURE 256
 #define INI_NAME    L"ds4bt2usb.ini"
 #define LOG_NAME    L"ds4bt2usb.log"
+#define PREV_NAME   L"ds4bt2usb-prev.log"
 #define CHOSEN_LIST L"ds4bt2usb-games.txt"     /* .exe files picked by hand, one UTF-8 path per line */
 /* Present in every proxy DLL we build: tells our files from the game's own ones. */
 #define OUR_MARKER  "ds4bt2usb %s proxy attached"
+/* Present only in the DLLs that can correct the sticks. */
+#define STICK_MARKER "Stick filter on"
+#define MASK_MARKER  "presented as DualShock 4"
+#define MASK_KEY     L"DualSenseAsDualShock4"
+#define STICK_NAME  L"ds4bt2usb-sticks.ini"    /* settings of the pad, next to this program */
+#define REPORT_NAME L"ds4bt2usb-sticks-test.html"
+#define BRIDGE_MARKER "XInput bridge enabled"        /* DLLs that can carry the bridge */
 
 bool g_russian;
 bool g_access_denied;
@@ -27,6 +36,8 @@ static WCHAR   g_self_dir[PATH_CCH];     /* folder of this program, with trailin
 static WCHAR   g_source_dir[PATH_CCH];   /* where our DLLs are, with trailing backslash */
 
 /* ---- Output and small helpers ---- */
+static void help(void);
+
 static void out(const WCHAR *fmt, ...) {
     WCHAR buf[4096];
     va_list ap;
@@ -132,17 +143,18 @@ static char *read_text(const WCHAR *path, DWORD max) {
     return buf;
 }
 
-static bool is_our_dll(const WCHAR *path) {
+static bool dll_contains(const WCHAR *path, const char *marker) {
     map_t m;
     if (!map_file(path, &m)) return false;
-    bool ours = false;
-    size_t n = strlen(OUR_MARKER);
+    bool found = false;
+    size_t n = strlen(marker);
     if (m.size < 8u * 1024 * 1024)
-        for (size_t i = 0; i + n <= m.size && !ours; i++)
-            ours = m.data[i] == 'd' && memcmp(m.data + i, OUR_MARKER, n) == 0;
+        for (size_t i = 0; i + n <= m.size && !found; i++)
+            found = m.data[i] == (uint8_t)marker[0] && memcmp(m.data + i, marker, n) == 0;
     unmap_file(&m);
-    return ours;
+    return found;
 }
+static bool is_our_dll(const WCHAR *path) { return dll_contains(path, OUR_MARKER); }
 
 int installed_proxy(const WCHAR *dir) {
     for (int p = 0; p < PX_COUNT; p++) {
@@ -523,8 +535,7 @@ const WCHAR *verdict_text(const game_t *g) {
                          : T("reads HID pads itself, worth trying", "сама читает HID-геймпады, стоит попробовать");
     case GD_BRIDGE: return g->result.tested ? T("XInput bridge, tested", "XInput-мост, проверено")
                                             : T("XInput only, will use the bridge", "только XInput, нужен мост");
-    case GD_NO_PAD: return g->facts.xinput910 ? T("uses only xinput9_1_0.dll, not supported", "использует только xinput9_1_0.dll, не поддерживается")
-                                              : T("no controller code found", "не нашёл кода для геймпада");
+    case GD_NO_PAD: return T("no controller code found", "не нашёл кода для геймпада");
     case GD_NO_SLOT: return T("loads none of our DLLs, or their names are taken", "не загружает ни одну из наших DLL или их имена заняты");
     }
     return L"";
@@ -709,6 +720,13 @@ static void explain_error(const WCHAR *what, const WCHAR *path) {
         out(T("  Close the game first.\n", "  Сначала закрой игру.\n"));
 }
 
+/* Puts the log of the last run aside: a log found later belongs to the next run, and that of a hung game stays. */
+static bool set_log_aside(const WCHAR *dir) {
+    WCHAR log[PATH_CCH], prev[PATH_CCH];
+    if (!join(log, dir, LOG_NAME) || !join(prev, dir, PREV_NAME)) return false;
+    return MoveFileExW(log, prev, MOVEFILE_REPLACE_EXISTING) || GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
 /* Removes only DLLs that carry our marker. */
 static bool remove_our_dlls(const WCHAR *dir, int *removed) {
     bool ok = true;
@@ -722,14 +740,191 @@ static bool remove_our_dlls(const WCHAR *dir, int *removed) {
     return ok;
 }
 
+/* ---- Stick correction ---- */
+static stick_settings_t g_sticks;
+static bool g_sticks_saved;            /* the user has saved settings at least once */
+
+const stick_settings_t *sticks_settings(void) { return &g_sticks; }
+
+void sticks_from_analysis(stick_settings_t *st, const stick_analysis_t *a) {
+    st->on = true;
+    st->cfg = a->cfg;
+}
+
+static int ini_int(const WCHAR *ini, const WCHAR *key, int def) {
+    return (int)GetPrivateProfileIntW(L"ds4bt2usb", key, def, ini);
+}
+
+static void read_sticks(const WCHAR *ini, stick_settings_t *st) {
+    stick_filter_cfg_t *c = &st->cfg;
+    stick_filter_defaults(c);
+    st->on = ini_int(ini, L"StickFix", 0) != 0;
+    c->spike_hold_ms   = ini_int(ini, L"StickSpikeHoldMs", c->spike_hold_ms);
+    c->spike_enable    = c->spike_hold_ms > 0;
+    c->noise_window_ms = ini_int(ini, L"StickNoiseWindowMs", c->noise_window_ms);
+    c->noise_enable    = c->noise_window_ms > 0;
+    c->noise_smooth_ms = ini_int(ini, L"StickNoiseSmoothMs", c->noise_smooth_ms);
+    c->center_auto     = ini_int(ini, L"StickCenterAuto", c->center_auto);
+    c->center[0] = (float)ini_int(ini, L"StickCenterLX", 128);
+    c->center[1] = (float)ini_int(ini, L"StickCenterLY", 128);
+    c->center[2] = (float)ini_int(ini, L"StickCenterRX", 128);
+    c->center[3] = (float)ini_int(ini, L"StickCenterRY", 128);
+    c->deadzone        = ini_int(ini, L"StickDeadzone", c->deadzone);
+}
+
+static void sticks_load(void) {
+    WCHAR ini[PATH_CCH];
+    stick_filter_defaults(&g_sticks.cfg);
+    g_sticks.on = false;
+    if (!join(ini, g_self_dir, STICK_NAME) || !is_file(ini)) return;
+    g_sticks_saved = true;
+    read_sticks(ini, &g_sticks);
+}
+
+bool sticks_of_game(int game, stick_settings_t *st) {
+    WCHAR ini[PATH_CCH];
+    if (game < 0 || game >= g_game_count || !join(ini, g_games[game].dir, INI_NAME)) return false;
+    if (ini_int(ini, L"StickFix", -1) < 0) return false;
+    read_sticks(ini, st);
+    return true;
+}
+
+static bool write_sticks(const stick_settings_t *st, const WCHAR *ini) {
+    const stick_filter_cfg_t *c = &st->cfg;
+    const struct { const WCHAR *key; int v; } keys[] = {
+        { L"StickFix", st->on }, { L"StickSpikeHoldMs", c->spike_enable ? c->spike_hold_ms : 0 },
+        { L"StickNoiseWindowMs", c->noise_enable ? c->noise_window_ms : 0 }, { L"StickNoiseSmoothMs", c->noise_smooth_ms },
+        { L"StickCenterAuto", c->center_auto }, { L"StickCenterLX", (int)(c->center[0] + 0.5f) },
+        { L"StickCenterLY", (int)(c->center[1] + 0.5f) }, { L"StickCenterRX", (int)(c->center[2] + 0.5f) },
+        { L"StickCenterRY", (int)(c->center[3] + 0.5f) }, { L"StickDeadzone", c->deadzone },
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
+        WCHAR v[16];
+        _snwprintf(v, 16, L"%d", keys[i].v);
+        if (!WritePrivateProfileStringW(L"ds4bt2usb", keys[i].key, v, ini)) return false;
+    }
+    return true;
+}
+
+bool sticks_save(const stick_settings_t *st) {
+    WCHAR ini[PATH_CCH];
+    if (!join(ini, g_self_dir, STICK_NAME) || !write_sticks(st, ini)) return false;
+    g_sticks = *st;
+    g_sticks_saved = true;
+    return true;
+}
+
+/* The DLL in the game folder is from a version that cannot correct the sticks yet. */
+static bool lacks_sticks(const game_t *g, int px) {
+    WCHAR dll[PATH_CCH];
+    proxy_path(dll, g->dir, px);
+    return !dll_contains(dll, STICK_MARKER);
+}
+
+int sticks_list_games(bool on, int only, WCHAR *buf, size_t cch, int *updates) {
+    *updates = 0;
+    int count = 0;
+    size_t used = 0;
+    buf[0] = 0;
+    for (int i = 0; i < g_game_count; i++) {
+        const game_t *g = &g_games[i];
+        int px = g->dir[0] ? installed_proxy(g->dir) : -1;
+        if (px < 0 || (only >= 0 && i != only)) continue;
+        count++;
+        bool update = on && lacks_sticks(g, px);
+        if (update) ++*updates;
+        int n = used + 2 >= cch ? -1 : _snwprintf(buf + used, cch - used - 1, L"%ls%ls\n", g->name,
+                           update ? T(" (the DLL will be updated)", " (DLL обновится)") : L"");
+        if (n < 0) { buf[used] = 0; used = cch; continue; }    /* list full: keep counting */
+        used += (size_t)n;
+        buf[used] = 0;
+    }
+    return count;
+}
+
+int sticks_apply(const stick_settings_t *st, int only) {
+    int failed = 0;
+    g_access_denied = false;
+    bool denied = false;
+    for (int i = 0; i < g_game_count; i++) {
+        const game_t *g = &g_games[i];
+        WCHAR ini[PATH_CCH];
+        int px = g->dir[0] ? installed_proxy(g->dir) : -1;
+        if (px < 0 || (only >= 0 && i != only)) continue;
+        join(ini, g->dir, INI_NAME);
+        bool ok = true;
+        if (st->on && lacks_sticks(g, px)) ok = install(g, px, ini_int(ini, L"XInputBridge", 0) != 0);
+        if (ok && !write_sticks(st, ini)) {
+            explain_error(T("cannot write", "не удалось записать"), ini);
+            ok = false;
+        }
+        denied |= g_access_denied;
+        if (!ok) { failed++; continue; }
+        out(st->on ? T("%ls: stick correction on.\n", "%ls: коррекция стиков включена.\n")
+                        : T("%ls: stick correction off.\n", "%ls: коррекция стиков выключена.\n"), g->name);
+    }
+    g_access_denied = denied;
+    return failed;
+}
+
+/* The report of the last test: next to the DLL of the game, for -1 next to this program. */
+bool sticks_report_path(int game, WCHAR html[PATH_CCH]) {
+    return join(html, game >= 0 && game < g_game_count ? g_games[game].dir : g_self_dir, REPORT_NAME);
+}
+
+static bool tune_from_file(const WCHAR *path) {
+    stick_samples_t s = { 0 };
+    stick_analysis_t a;
+    FILE *f = _wfopen(path, L"rb");
+    if (f) { stick_csv_read(f, &s); fclose(f); }
+    bool ok = s.n > 1 && stick_analyze(&a, s.v, s.n);
+    if (ok) {
+        stick_settings_t st;
+        sticks_from_analysis(&st, &a);
+        ok = sticks_save(&st);
+        stick_analysis_free(&a);
+    }
+    free(s.v);
+    if (!ok) out(T("Could not use the recording: %ls\n", "Не удалось использовать запись: %ls\n"), path);
+    return ok;
+}
+
+static int sticks_command(const WCHAR *arg, const WCHAR *extra) {
+    if (!_wcsicmp(arg, L"test")) { sticks_window(NULL, -1); return 0; }
+    stick_settings_t st = g_sticks;
+    if (!_wcsicmp(arg, L"on") || !_wcsicmp(arg, L"off")) {
+        st.on = !_wcsicmp(arg, L"on");
+        if (!sticks_save(&st)) {
+            out(T("Could not save the settings.\n", "Не удалось сохранить настройки.\n"));
+            return 1;
+        }
+        if (sticks_apply(&g_sticks, -1)) return 1;
+    } else if (!_wcsicmp(arg, L"tune")) {
+        if (!*extra || !tune_from_file(extra)) return 1;
+        if (sticks_apply(&g_sticks, -1)) return 1;
+    } else if (*arg) {
+        help();
+        return 2;
+    }
+    const stick_filter_cfg_t *c = &g_sticks.cfg;
+    out(g_sticks.on ? T("Stick correction is on.\n", "Коррекция стиков включена.\n")
+                    : T("Stick correction is off.\n", "Коррекция стиков выключена.\n"));
+    out(T("  smoothing %d / %d ms, jump hold %d ms, deadzone %d, center L %.0f/%.0f R %.0f/%.0f\n",
+          "  сглаживание %d / %d мс, удержание скачка %d мс, мёртвая зона %d, центр L %.0f/%.0f R %.0f/%.0f\n"),
+        c->noise_enable ? c->noise_window_ms : 0, c->noise_smooth_ms, c->spike_enable ? c->spike_hold_ms : 0, c->deadzone,
+        c->center[0], c->center[1], c->center[2], c->center[3]);
+    if (!g_sticks_saved)
+        out(T("  Default settings. Pick them for your pad: sticks test\n", "  Настройки по умолчанию. Подобрать под свой геймпад: sticks test\n"));
+    return 0;
+}
+
 bool install(const game_t *g, int px, bool bridge) {
-    WCHAR src[PATH_CCH], dst[PATH_CCH], ini[PATH_CCH], log[PATH_CCH];
+    WCHAR src[PATH_CCH], dst[PATH_CCH], ini[PATH_CCH];
     g_access_denied = false;
     out(L"%ls: %hs.dll%ls\n", g->name, gd_proxy_names[px], bridge ? L" + XInputBridge=1" : L"");
     proxy_path(src, g_source_dir, px);
     proxy_path(dst, g->dir, px);
     join(ini, g->dir, INI_NAME);
-    join(log, g->dir, LOG_NAME);
     if (!is_file(src)) {
         out(T("  %ls is missing, keep ds4bt2usb-setup.exe next to the DLLs.\n",
               "  Нет файла %ls: ds4bt2usb-setup.exe должен лежать рядом с DLL.\n"), src);
@@ -741,19 +936,23 @@ bool install(const game_t *g, int px, bool bridge) {
         return false;
     }
     if (!remove_our_dlls(g->dir, NULL)) return false;
-    if (!is_file(ini)) {
-        WCHAR ini_src[PATH_CCH];
-        join(ini_src, g_source_dir, INI_NAME);
-        if (is_file(ini_src) && !CopyFileW(ini_src, ini, TRUE)) {
-            explain_error(T("cannot create", "не удалось создать"), ini);
-            return false;
-        }
+    WCHAR ini_src[PATH_CCH];
+    join(ini_src, g_source_dir, INI_NAME);
+    /* An existing INI keeps its stick settings: they may have been edited by hand. */
+    bool need_sticks = !is_file(ini) || ini_int(ini, L"StickFix", -1) < 0;
+    if (!is_file(ini) && is_file(ini_src) && !CopyFileW(ini_src, ini, TRUE)) {
+        explain_error(T("cannot create", "не удалось создать"), ini);
+        return false;
+    }
+    if (need_sticks && g_sticks_saved && !write_sticks(&g_sticks, ini)) {
+        explain_error(T("cannot write", "не удалось записать"), ini);
+        return false;
     }
     if (!WritePrivateProfileStringW(L"ds4bt2usb", L"XInputBridge", bridge ? L"1" : L"0", ini)) {
         explain_error(T("cannot write", "не удалось записать"), ini);
         return false;
     }
-    DeleteFileW(log);                    /* so that a log found later belongs to this DLL */
+    set_log_aside(g->dir);
     if (!CopyFileW(src, dst, TRUE)) {    /* TRUE: never overwrite */
         explain_error(T("cannot copy to", "не удалось скопировать в"), dst);
         return false;
@@ -763,13 +962,13 @@ bool install(const game_t *g, int px, bool bridge) {
 }
 
 void uninstall(const game_t *g) {
-    static const WCHAR *const extra[] = { INI_NAME, LOG_NAME };
+    static const WCHAR *const extra[] = { INI_NAME, LOG_NAME, PREV_NAME, REPORT_NAME };
     int removed = 0;
     g_access_denied = false;
     bool ok = remove_our_dlls(g->dir, &removed);
     if (!ok) return;
     if (!removed) { out(T("%ls: nothing to remove.\n", "%ls: удалять нечего.\n"), g->name); return; }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 4; i++) {
         WCHAR path[PATH_CCH];
         if (join(path, g->dir, extra[i])) DeleteFileW(path);
     }
@@ -795,21 +994,83 @@ static log_state_t read_log(const game_t *g, bool *busy, bool *wired) {
     return s;
 }
 
+/* Goes round the list, so that every DLL can be reached again. */
 int next_candidate(const game_t *g, int current) {
-    for (int i = 0; i < g->result.count; i++)
-        if (g->result.order[i] == current) return i + 1 < g->result.count ? g->result.order[i + 1] : -1;
-    return g->result.count ? g->result.order[0] : -1;
+    int n = g->result.count, i = 0;
+    while (i < n && g->result.order[i] != current) i++;
+    if (i == n) return n ? g->result.order[0] : -1;
+    return n > 1 ? g->result.order[(i + 1) % n] : -1;
 }
 
+static bool is_xinput_proxy(int px) { return px == PX_XINPUT1_4 || px == PX_XINPUT1_3; }
+
+bool uses_xinput(const game_t *g) { return g->facts.xinput || g->facts.xinput910; }
+
+/* Every DLL can carry the bridge, so the installed one stays when it can. */
 int bridge_candidate(const game_t *g) {
-    int px = -1;
+    int px = g->dir[0] ? installed_proxy(g->dir) : -1;
+    if (px >= 0 && !g->facts.blocked[px]) return px;
+    px = -1;
     for (int p = PX_XINPUT1_4; p <= PX_XINPUT1_3; p++)
         if (!g->facts.blocked[p] && g->facts.evidence[p] && (px < 0 || g->facts.evidence[p] > g->facts.evidence[px])) px = p;
-    return px;
+    return px >= 0 ? px : g->result.count ? g->result.order[0] : -1;
+}
+
+int standard_candidate(const game_t *g) {
+    int px = installed_proxy(g->dir);
+    if (px >= 0 && !is_xinput_proxy(px)) return px;
+    for (int i = 0; i < g->result.count; i++)
+        if (!is_xinput_proxy(g->result.order[i])) return g->result.order[i];
+    return g->result.count ? g->result.order[0] : installed_proxy(g->dir);
+}
+
+static bool game_option(const game_t *g, const WCHAR *key) {
+    WCHAR ini[PATH_CCH];
+    return g->dir[0] && join(ini, g->dir, INI_NAME) && ini_int(ini, key, 0) != 0;
+}
+
+bool bridge_active(const game_t *g) {
+    int px = g->dir[0] ? installed_proxy(g->dir) : -1;
+    WCHAR dll[PATH_CCH];
+    if (px < 0 || !game_option(g, L"XInputBridge")) return false;
+    proxy_path(dll, g->dir, px);
+    return dll_contains(dll, BRIDGE_MARKER);
+}
+
+static bool knows_mask(const game_t *g, int px) {
+    WCHAR dll[PATH_CCH];
+    proxy_path(dll, g->dir, px);
+    return dll_contains(dll, MASK_MARKER);
+}
+
+bool mask_active(const game_t *g) {
+    int px = g->dir[0] ? installed_proxy(g->dir) : -1;
+    return px >= 0 && game_option(g, MASK_KEY) && knows_mask(g, px);
+}
+
+bool set_mask(const game_t *g, bool on) {
+    WCHAR ini[PATH_CCH];
+    int px = g->dir[0] ? installed_proxy(g->dir) : -1;
+    g_access_denied = false;
+    if (px < 0) {
+        out(T("%ls: install our DLL first.\n", "%ls: сначала установи нашу DLL.\n"), g->name);
+        return false;
+    }
+    if (on && !knows_mask(g, px) && !install(g, px, game_option(g, L"XInputBridge"))) return false;   /* an older DLL */
+    join(ini, g->dir, INI_NAME);
+    if (!WritePrivateProfileStringW(L"ds4bt2usb", MASK_KEY, on ? L"1" : L"0", ini)) {
+        explain_error(T("cannot write", "не удалось записать"), ini);
+        return false;
+    }
+    out(on ? T("%ls: a Bluetooth DualSense is now shown as a DualShock 4. Restart the game.\n",
+               "%ls: DualSense по Bluetooth теперь виден игре как DualShock 4. Перезапусти игру.\n")
+           : T("%ls: the DualSense is shown as itself again. Restart the game.\n",
+               "%ls: DualSense снова виден игре как есть. Перезапусти игру.\n"), g->name);
+    return true;
 }
 
 const WCHAR *state_text(const game_t *g) {
-    static WCHAR buf[128];
+    static WCHAR buf[160];
     int px = g->dir[0] ? installed_proxy(g->dir) : -1;
     if (px < 0) return verdict_text(g);
     bool busy, wired;
@@ -819,6 +1080,16 @@ const WCHAR *state_text(const game_t *g) {
              : s == LOG_PAD      ? T("pad opened, no input yet", "геймпад открыт, ввода ещё не было")
              : s == LOG_ATTACHED ? T("loaded, pad not opened", "загрузилась, геймпад не открыт")
                                  : T("not checked", "не проверена"));
+    const WCHAR *extras[3];
+    int n = 0;
+    if (bridge_active(g)) extras[n++] = T("bridge", "мост");
+    if (game_option(g, L"StickFix") && !lacks_sticks(g, px)) extras[n++] = T("sticks", "стики");
+    if (mask_active(g)) extras[n++] = L"DualShock 4";
+    for (int i = 0; i < n; i++) {
+        wcscat(buf, i ? L", " : L" (");
+        wcscat(buf, extras[i]);
+    }
+    if (n) wcscat(buf, L")");
     return buf;
 }
 
@@ -842,7 +1113,7 @@ static void print_status(const game_t *g) {
         else {
             out(T("  Check that the pad is connected over Bluetooth and DS4Windows / Steam Input are off.\n",
                   "  Проверь, что геймпад подключён по Bluetooth, а DS4Windows и Steam Input выключены.\n"));
-            if (g->facts.xinput && !g->result.bridge)
+            if (uses_xinput(g) && !bridge_active(g))
                 out(gui_active() ? T("  If they are, press \"XInput bridge\".\n", "  Если всё так, нажми «XInput-мост».\n")
                                  : T("  If they are, try the XInput bridge: bridge <game>\n",
                                      "  Если всё так, попробуй XInput-мост: bridge <игра>\n"));
@@ -862,7 +1133,7 @@ void test_game(const game_t *g) {
     if (installed_proxy(g->dir) < 0) { print_status(g); return; }
     WCHAR log[PATH_CCH], url[64];
     join(log, g->dir, LOG_NAME);
-    if (!DeleteFileW(log) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+    if (!set_log_aside(g->dir)) {
         explain_error(T("cannot delete", "не удалось удалить"), log);
         return;
     }
@@ -925,10 +1196,15 @@ static void help(void) {
           "  test <game>       start the game and check that the pad works\n"
           "  status            show how the installed DLLs are doing\n"
           "  next <game>       replace the DLL with the next suitable one\n"
-          "  bridge <game>     switch to the XInput bridge\n"
+          "  bridge <game> [off]    switch to the XInput bridge or back to the usual DLL\n"
+          "  ds4 <game> [off]  show a DualSense to the game as a DualShock 4\n"
           "  uninstall <game>  remove our files\n"
           "  install-all       install into every game with native PlayStation pad support\n"
-          "  scan              list the games\n",
+          "  scan              list the games\n"
+          "  sticks            show the stick correction settings\n"
+          "  sticks test       check the pad and pick the settings\n"
+          "  sticks on | off   turn the correction on or off in all games with our DLL\n"
+          "  sticks tune <csv> pick the settings from a stick_recorder recording\n",
           "\nds4bt2usb-setup без аргументов открывает окно.\n"
           "Команды (<игра> = номер, часть названия, папка или .exe):\n"
           "  <номер>           установить предложенную DLL\n"
@@ -936,16 +1212,22 @@ static void help(void) {
           "  test <игра>       запустить игру и проверить, работает ли геймпад\n"
           "  status            показать, как дела у установленных DLL\n"
           "  next <игра>       заменить DLL на следующую подходящую\n"
-          "  bridge <игра>     переключить на XInput-мост\n"
+          "  bridge <игра> [off]    включить XInput-мост или вернуть обычную DLL\n"
+          "  ds4 <игра> [off]  показывать DualSense игре как DualShock 4\n"
           "  uninstall <игра>  удалить наши файлы\n"
           "  install-all       установить во все игры со своей поддержкой геймпадов PlayStation\n"
-          "  scan              показать список игр\n"));
+          "  scan              показать список игр\n"
+          "  sticks            показать настройки коррекции стиков\n"
+          "  sticks test       проверить геймпад и подобрать настройки\n"
+          "  sticks on | off   включить или выключить коррекцию во всех играх с нашей DLL\n"
+          "  sticks tune <csv> подобрать настройки по записи stick_recorder\n"));
 }
 
 /* Returns the process exit code: 0 = done. */
 static int run_command(const WCHAR *verb, const WCHAR *arg, const WCHAR *extra) {
     if (!_wcsicmp(verb, L"help")) { help(); return 0; }
     if (!_wcsicmp(verb, L"scan")) { print_games(); return 0; }
+    if (!_wcsicmp(verb, L"sticks")) return sticks_command(arg, extra);
     if (!_wcsicmp(verb, L"status") && !*arg) {
         int n = 0;
         for (int i = 0; i < g_game_count; i++)
@@ -967,9 +1249,9 @@ static int run_command(const WCHAR *verb, const WCHAR *arg, const WCHAR *extra) 
     wcstol(verb, &end, 10);
     if (*verb && !*end) { extra = arg; arg = verb; verb = L"install"; }
 
-    static const WCHAR *const verbs[] = { L"install", L"test", L"status", L"next", L"bridge", L"uninstall" };
+    static const WCHAR *const verbs[] = { L"install", L"test", L"status", L"next", L"bridge", L"uninstall", L"ds4" };
     bool known = false;
-    for (int i = 0; i < 6; i++) if (!_wcsicmp(verb, verbs[i])) known = true;
+    for (int i = 0; i < 7; i++) if (!_wcsicmp(verb, verbs[i])) known = true;
     if (!known || !*arg) { help(); return 2; }
 
     game_t *g = select_game(arg);
@@ -981,6 +1263,8 @@ static int run_command(const WCHAR *verb, const WCHAR *arg, const WCHAR *extra) 
         return 1;
     }
     if (!_wcsicmp(verb, L"test")) { test_game(g); return 0; }
+    bool off = !_wcsicmp(extra, L"off");
+    if (!_wcsicmp(verb, L"ds4")) return set_mask(g, !off) ? 0 : 1;
 
     int px = -1;
     bool bridge = g->result.bridge;
@@ -994,17 +1278,23 @@ static int run_command(const WCHAR *verb, const WCHAR *arg, const WCHAR *extra) 
                   "%hs.dll сюда не подходит: у игры есть своя или ей нужны функции, которых нет в нашей.\n"), gd_proxy_names[px]);
             return 1;
         }
-        bridge = bridge && (px == PX_XINPUT1_4 || px == PX_XINPUT1_3);
+    } else if (!_wcsicmp(verb, L"bridge") && off) {
+        if (!bridge_active(g)) { out(T("%ls: the bridge is not on.\n", "%ls: мост не включён.\n"), g->name); return 1; }
+        bridge = false;
+        px = standard_candidate(g);
     } else if (!_wcsicmp(verb, L"bridge")) {
         bridge = true;
         px = bridge_candidate(g);
         if (px < 0) {
-            out(T("%ls does not use xinput1_4 / xinput1_3, the bridge will not help.\n",
-                  "%ls не использует xinput1_4 / xinput1_3, мост не поможет.\n"), g->name);
+            out(L"%ls: %ls.\n", g->name, T("loads none of our DLLs, there is nowhere to put the bridge",
+                                           "не загружает ни одну из наших DLL, мост поставить некуда"));
             return 1;
         }
+        if (!uses_xinput(g)) out(T("  Warning: no XInput found in the game files, the bridge may not help.\n",
+                                   "  Внимание: XInput в файлах игры не найден, мост может не помочь.\n"));
     } else if (!_wcsicmp(verb, L"next")) {
         px = next_candidate(g, installed_proxy(g->dir));
+        if (installed_proxy(g->dir) >= 0) bridge = bridge_active(g);
         if (px < 0) { out(T("%ls: no more suitable DLLs.\n", "%ls: других подходящих DLL нет.\n"), g->name); return 1; }
     } else {
         if (!g->result.count) { out(L"%ls: %ls\n", g->name, verdict_text(g)); return 1; }
@@ -1032,6 +1322,7 @@ int main(void) {
     if (!n || n >= PATH_CCH) return 1;
     dir_of(g_self_dir, g_self_dir);
     int proxies = load_our_proxies();
+    sticks_load();
     if (argc < 2) return gui_main(proxies > 0);
     if (!proxies)
         out(T("No ds4bt2usb DLLs next to ds4bt2usb-setup.exe: unpack the whole archive into one folder.\n",

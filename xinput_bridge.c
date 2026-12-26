@@ -5,16 +5,12 @@
  * game, a mapper) switches the pad to report 0x11/0x31, DirectInput goes silent until the pad is
  * reconnected. Reading HID directly works in either mode.
  *
- * Active only in xinput proxies (built with -DDS4_XI=<proxy name>) and only with XInputBridge=1. */
+ * Works from any of our DLLs, only with XInputBridge=1. The xinput proxies (built with
+ * -DDS4_XI=<proxy name>) replace the functions they export. In every DLL the XInput imports and
+ * GetProcAddress results of the game are redirected here as well, whatever XInput DLL it uses. */
 #include "ds4_proxy.h"
 #include "ds4_protocol.h"
-
-#ifndef DS4_XI
-
-void ds4_bridge_install(void) {}
-void *ds4_bridge_lookup(const char *name) { (void)name; return NULL; }
-
-#else
+#include "stick_fix.h"
 
 #include <setupapi.h>
 #include <string.h>
@@ -24,10 +20,12 @@ void *ds4_bridge_lookup(const char *name) { (void)name; return NULL; }
 #define DS4_BRIDGE_SETUP_DLL L"setupapi.dll"
 #endif
 
+#ifdef DS4_XI
 #define XI_CAT2(a, b, c) a##b##c
 #define XI_CAT(a, b, c)  XI_CAT2(a, b, c)
 #define XI_PTR(fn)       XI_CAT(p_, DS4_XI, fn)
 extern FARPROC XI_PTR(_XInputGetState), XI_PTR(_XInputSetState), XI_PTR(_XInputGetCapabilities), XI_PTR(_ord_100);
+#endif
 
 typedef struct { WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; } xi_gamepad_t;
 typedef struct { DWORD packet; xi_gamepad_t pad; } xi_state_t;
@@ -50,28 +48,51 @@ static BOOL (WINAPI *pGetDetailW)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, PSP_DEVIC
 static BOOL (WINAPI *pDestroyList)(HDEVINFO);
 
 static bool     g_enabled = false;
+static bool     g_ready = false;             /* the system functions are loaded */
+static bool     g_used = false;              /* the game got at least one of our XInput functions */
 static INIT_ONCE g_start_once = INIT_ONCE_STATIC_INIT;
+static SRWLOCK  g_connect_lock = SRWLOCK_INIT; /* one attempt to open the pad at a time; taken before g_lock */
 static SRWLOCK  g_lock = SRWLOCK_INIT;       /* guards everything below */
 static HANDLE   g_dev = INVALID_HANDLE_VALUE;
 static bool     g_connected = false;
 static bool     g_is_bt, g_is_ds5;
 static USHORT   g_pid;
+static WCHAR    g_path[600];                 /* device path of the last pad opened */
 static uint8_t  g_ds5_seq;
 static xi_state_t g_state;
 static BYTE     g_rumble_l, g_rumble_r;
 
-#define LOAD(var, mod, name) (var = (__typeof__(var))(void *)GetProcAddress(mod, name))
+/* The bridge works past our own hooks, whatever other programs did to the imports of this DLL. */
+static __typeof__(&CreateFileW)         pCreateFileW;
+static __typeof__(&ReadFile)            pReadFile;
+static __typeof__(&WriteFile)           pWriteFile;
+static __typeof__(&CloseHandle)         pCloseHandle;
+static __typeof__(&GetOverlappedResult) pGetOverlappedResult;
+static __typeof__(&CancelIoEx)          pCancelIoEx;
+
+#define LOAD(var, mod, name) (var = (__typeof__(var))(void *)ds4_real_proc(mod, name))
 
 static bool load_apis(void) {
     HMODULE hid = LoadLibraryW(DS4_BRIDGE_HID_DLL), su = LoadLibraryW(DS4_BRIDGE_SETUP_DLL);
-    if (!hid || !su) return false;
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!hid || !su || !k32) return false;
+    void *gpa = (void *)GetProcAddress;
+    if (gpa != (void *)ds4_real_proc(k32, "GetProcAddress"))
+        ds4_log("Bridge: another program has replaced GetProcAddress in this DLL, using the real one");
+    LOAD(pCreateFileW,         k32, "CreateFileW");
+    LOAD(pReadFile,            k32, "ReadFile");
+    LOAD(pWriteFile,           k32, "WriteFile");
+    LOAD(pCloseHandle,         k32, "CloseHandle");
+    LOAD(pGetOverlappedResult, k32, "GetOverlappedResult");
+    LOAD(pCancelIoEx,          k32, "CancelIoEx");
     LOAD(pHidGuid,        hid, "HidD_GetHidGuid");
     LOAD(pGetAttributes,  hid, "HidD_GetAttributes");
     LOAD(pGetClassDevsW,  su, "SetupDiGetClassDevsW");
     LOAD(pEnumInterfaces, su, "SetupDiEnumDeviceInterfaces");
     LOAD(pGetDetailW,     su, "SetupDiGetDeviceInterfaceDetailW");
     LOAD(pDestroyList,    su, "SetupDiDestroyDeviceInfoList");
-    return pHidGuid && pGetAttributes && pGetClassDevsW && pEnumInterfaces && pGetDetailW && pDestroyList;
+    return pCreateFileW && pReadFile && pWriteFile && pCloseHandle && pGetOverlappedResult && pCancelIoEx &&
+           pHidGuid && pGetAttributes && pGetClassDevsW && pEnumInterfaces && pGetDetailW && pDestroyList;
 }
 
 static bool path_is_bt(const WCHAR *p) {
@@ -82,8 +103,15 @@ static bool path_is_bt(const WCHAR *p) {
     return false;
 }
 
+static bool path_is_sony(const WCHAR *p) {
+    for (; lstrlenW(p) >= 4; p++) {
+        if (CompareStringOrdinal(p, 4, L"054c", 4, TRUE) == CSTR_EQUAL) return true;
+    }
+    return false;
+}
+
 /* Find and open the first usable Sony pad. verbose: log what was seen even if nothing matched. */
-static HANDLE open_pad(bool *is_bt, USHORT *pid, bool verbose) {
+static HANDLE open_pad(bool *is_bt, USHORT *pid, WCHAR path[600], bool verbose) {
     GUID guid;
     pHidGuid(&guid);
     HDEVINFO devs = pGetClassDevsW(&guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
@@ -102,11 +130,15 @@ static HANDLE open_pad(bool *is_bt, USHORT *pid, bool verbose) {
         if (!pGetDetailW(devs, &ifd, &det.d, sizeof(det) - sizeof(WCHAR), NULL, NULL)) continue;
         total++;
 
-        HANDLE q = CreateFileW(det.d.DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (q == INVALID_HANDLE_VALUE) continue;
+        HANDLE q = pCreateFileW(det.d.DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (q == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (verbose && path_is_sony(det.d.DevicePath)) ds4_log("Bridge: cannot open err=%lu %ls", err, det.d.DevicePath);
+            continue;
+        }
         hid_attr_t a = { sizeof(a), 0, 0, 0 };
         BOOLEAN ok = pGetAttributes(q, &a);
-        CloseHandle(q);
+        pCloseHandle(q);
         if (!ok || !sony_is_vid_pid(a.vid, a.pid)) continue;
 
         bool bt = path_is_bt(det.d.DevicePath);
@@ -114,7 +146,7 @@ static HANDLE open_pad(bool *is_bt, USHORT *pid, bool verbose) {
             if (verbose) ds4_log("Bridge: wired DualSense is not supported, skipping");
             continue;
         }
-        HANDLE h = CreateFileW(det.d.DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        HANDLE h = pCreateFileW(det.d.DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
         if (h == INVALID_HANDLE_VALUE) {
             if (verbose) ds4_log("Bridge: pad PID=%04X found but cannot be opened, err=%lu", a.pid, GetLastError());
@@ -123,6 +155,7 @@ static HANDLE open_pad(bool *is_bt, USHORT *pid, bool verbose) {
         ds4_log("Bridge: opened pad PID=%04X via %s", a.pid, bt ? "Bluetooth" : "USB");
         *is_bt = bt;
         *pid = a.pid;
+        lstrcpynW(path, det.d.DevicePath, 600);
         found = h;
     }
     pDestroyList(devs);
@@ -163,13 +196,13 @@ static BOOL write_report(const uint8_t *buf, DWORD len) {
     ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!ov.hEvent) return FALSE;
     DWORD done = 0;
-    BOOL ok = WriteFile(g_dev, buf, len, NULL, &ov);
+    BOOL ok = pWriteFile(g_dev, buf, len, NULL, &ov);
     if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        if (WaitForSingleObject(ov.hEvent, 200) != WAIT_OBJECT_0) CancelIoEx(g_dev, &ov);
-        ok = GetOverlappedResult(g_dev, &ov, &done, TRUE);
+        if (WaitForSingleObject(ov.hEvent, 200) != WAIT_OBJECT_0) pCancelIoEx(g_dev, &ov);
+        ok = pGetOverlappedResult(g_dev, &ov, &done, TRUE);
     }
     DWORD err = GetLastError();
-    CloseHandle(ov.hEvent);
+    pCloseHandle(ov.hEvent);
     SetLastError(err);
     return ok;
 }
@@ -199,15 +232,18 @@ static void send_output_locked(void) {
     }
 }
 
-static bool try_connect(bool verbose) {
+static bool connect_locked(bool verbose) {
+    if (g_connected) return true;
     bool bt = false;
     USHORT pid = 0;
-    HANDLE h = open_pad(&bt, &pid, verbose);
+    WCHAR path[600];
+    HANDLE h = open_pad(&bt, &pid, path, verbose);
     if (h == INVALID_HANDLE_VALUE) return false;
     AcquireSRWLockExclusive(&g_lock);
     g_dev = h;
     g_is_bt = bt;
     g_pid = pid;
+    lstrcpyW(g_path, path);
     g_is_ds5 = ds5_is_vid_pid(DS4_VID, pid);
     g_rumble_l = g_rumble_r = 0;
     ZeroMemory(&g_state.pad, sizeof(g_state.pad));
@@ -218,18 +254,28 @@ static bool try_connect(bool verbose) {
     return true;
 }
 
+/* Called by the bridge thread and by the game's threads (first XInput call, opening a pad). */
+static bool try_connect(bool verbose) {
+    AcquireSRWLockExclusive(&g_connect_lock);
+    bool ok = connect_locked(verbose);
+    ReleaseSRWLockExclusive(&g_connect_lock);
+    return ok;
+}
+
 static void read_until_disconnect(HANDLE ev) {
     static uint8_t raw[DS4_BT_MAX_REPORT_LEN];
-    HANDLE h = g_dev; /* only this thread changes it once running */
+    HANDLE h = g_dev; /* only this thread closes it, and nobody replaces it while g_connected */
     uint8_t last_id = 0;
+    stick_fix_t sticks;
+    ZeroMemory(&sticks, sizeof(sticks));
     for (;;) {
         OVERLAPPED ov;
         ZeroMemory(&ov, sizeof(ov));
         ov.hEvent = ev;
         ResetEvent(ev);
         DWORD got = 0;
-        BOOL ok = ReadFile(h, raw, sizeof(raw), NULL, &ov);
-        if (ok || GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(h, &ov, &got, TRUE);
+        BOOL ok = pReadFile(h, raw, sizeof(raw), NULL, &ov);
+        if (ok || GetLastError() == ERROR_IO_PENDING) ok = pGetOverlappedResult(h, &ov, &got, TRUE);
         if (!ok) {
             ds4_log("Bridge: pad lost, err=%lu", GetLastError());
             return;
@@ -249,6 +295,7 @@ static void read_until_disconnect(HANDLE ev) {
             last_id = raw[0];
             ds4_log("Bridge: receiving input report 0x%02X (%lu bytes)", raw[0], got);
         }
+        stick_fix_apply(&sticks, usb, g_is_ds5, !g_is_bt || raw[0] != DS4_REPORT_BT_INPUT_SHORT);
         xi_gamepad_t pad;
         ZeroMemory(&pad, sizeof(pad));
         decode(usb, ds5_full, &pad);
@@ -271,7 +318,7 @@ static DWORD WINAPI bridge_thread(LPVOID arg) {
         if (g_connected) {
             read_until_disconnect(ev);
             AcquireSRWLockExclusive(&g_lock);
-            CloseHandle(g_dev);
+            pCloseHandle(g_dev);
             g_dev = INVALID_HANDLE_VALUE;
             g_connected = false;
             ReleaseSRWLockExclusive(&g_lock);
@@ -289,9 +336,10 @@ static BOOL CALLBACK bridge_start(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         ds4_log("Bridge: HID/SetupAPI unavailable");
         return TRUE;
     }
+    g_ready = true;
     try_connect(true);
     HANDLE t = CreateThread(NULL, 0, bridge_thread, NULL, 0, NULL);
-    if (t) CloseHandle(t);
+    if (t) pCloseHandle(t);
     return TRUE;
 }
 
@@ -406,9 +454,63 @@ void *ds4_bridge_lookup(const char *name) {
     return NULL;
 }
 
+/* dll: file name of the DLL the function comes from; name, or NULL and an ordinal. Returns our function
+ * and remembers the real one, or NULL when it is not an XInput function we replace. */
+void *ds4_bridge_xinput(const char *dll, const char *name, WORD ordinal, void *real) {
+    enum { STATE, STATE_EX, VIBRATION, CAPS } fn;
+    if (!g_enabled || !dll || CompareStringA(LOCALE_INVARIANT, NORM_IGNORECASE, dll, 6, "xinput", 6) != CSTR_EQUAL) return NULL;
+    bool v910 = CompareStringA(LOCALE_INVARIANT, NORM_IGNORECASE, dll, 9, "xinput9_1", 9) == CSTR_EQUAL;
+    if (name) {
+        if (strcmp(name, "XInputGetState") == 0)             fn = STATE;
+        else if (strcmp(name, "XInputSetState") == 0)        fn = VIBRATION;
+        else if (strcmp(name, "XInputGetCapabilities") == 0) fn = CAPS;
+        else return NULL;
+    } else if (v910) {                       /* numbered differently from the other versions */
+        if (ordinal == 2)      fn = CAPS;
+        else if (ordinal == 4) fn = STATE;
+        else if (ordinal == 5) fn = VIBRATION;
+        else return NULL;
+    } else {
+        if (ordinal == 2)        fn = STATE;
+        else if (ordinal == 3)   fn = VIBRATION;
+        else if (ordinal == 4)   fn = CAPS;
+        else if (ordinal == 100) fn = STATE_EX;
+        else return NULL;
+    }
+    void *const ours[] = { (void *)br_XInputGetState, (void *)br_XInputGetStateEx, (void *)br_XInputSetState,
+                           (void *)br_XInputGetCapabilities };
+#ifndef DS4_XI
+    if (real != ours[fn]) {
+        if (fn == STATE && !real_get_state)            real_get_state = (PFN_XGetState)real;
+        else if (fn == STATE_EX && !real_get_state_ex) real_get_state_ex = (PFN_XGetState)real;
+        else if (fn == VIBRATION && !real_set_state)   real_set_state = (PFN_XSetState)real;
+        else if (fn == CAPS && !real_get_caps)         real_get_caps = (PFN_XGetCaps)real;
+    }
+#else
+    (void)real;                              /* taken from the system DLL in ds4_bridge_install() */
+#endif
+    if (!g_used) { g_used = true; ds4_log("Bridge: the game uses %s", dll); }
+    return ours[fn];
+}
+
+/* A game that also reads PlayStation pads itself would get every press twice. Once it has our XInput
+ * functions, the pad the bridge reads is not there for it. */
+bool ds4_bridge_hides(const WCHAR *path) {
+    if (!g_enabled || !g_used || !path) return false;
+    /* A pad switched on after the start: take it before the game does, not a second later. */
+    if (!bridge_connected() && g_ready) try_connect(false);
+    AcquireSRWLockShared(&g_lock);
+    bool hide = g_path[0] && lstrcmpiW(path, g_path) == 0;
+    ReleaseSRWLockShared(&g_lock);
+    static LONG s_logged = 0;
+    if (hide && InterlockedExchange(&s_logged, 1) == 0) ds4_log("Bridge: hiding the pad itself, the game gets it through XInput only");
+    return hide;
+}
+
 /* Called from DllMain after the real xinput exports are resolved. Only swaps pointers. */
 void ds4_bridge_install(void) {
     if (!g_cfg.xinput_bridge) return;
+#ifdef DS4_XI
     real_get_state    = (PFN_XGetState)XI_PTR(_XInputGetState);
     real_get_state_ex = (PFN_XGetState)XI_PTR(_ord_100);
     real_set_state    = (PFN_XSetState)XI_PTR(_XInputSetState);
@@ -417,8 +519,7 @@ void ds4_bridge_install(void) {
     XI_PTR(_ord_100)               = (FARPROC)br_XInputGetStateEx;
     XI_PTR(_XInputSetState)        = (FARPROC)br_XInputSetState;
     XI_PTR(_XInputGetCapabilities) = (FARPROC)br_XInputGetCapabilities;
+#endif
     g_enabled = true;
     ds4_log("XInput bridge enabled");
 }
-
-#endif /* DS4_XI */

@@ -244,16 +244,19 @@ void gd_decide(const gd_facts_t *f, const char *exe_name, gd_result_t *out) {
     if (out->tested)         out->verdict = out->bridge ? GD_BRIDGE : GD_NATIVE;
     else if (f->scepad)      out->verdict = GD_NATIVE;
     else if (f->hid)         out->verdict = GD_MAYBE;
-    else if (f->xinput)      out->verdict = GD_BRIDGE;
+    else if (f->xinput || f->xinput910) out->verdict = GD_BRIDGE;
     else                     out->verdict = GD_NO_PAD;    /* still list the DLLs: packed games hide their strings */
     out->bridge = out->verdict == GD_BRIDGE;
 
     if (tested_proxy >= 0) out->order[out->count++] = tested_proxy;
-    for (int ev = EV_STATIC; ev > EV_NONE; ev--) {
-        for (int p = 0; p < PX_COUNT; p++) {
-            if ((int)f->evidence[p] != ev || f->blocked[p] || p == tested_proxy) continue;
-            if (out->bridge && !is_xinput(p)) continue;
-            out->order[out->count++] = p;
+    /* The bridge works from every DLL, but in place of XInput itself it depends on nothing else. */
+    for (int pass = out->bridge ? 0 : 1; pass < 2; pass++) {
+        for (int ev = EV_STATIC; ev > EV_NONE; ev--) {
+            for (int p = 0; p < PX_COUNT; p++) {
+                if ((int)f->evidence[p] != ev || f->blocked[p] || p == tested_proxy) continue;
+                if (out->bridge && is_xinput(p) != (pass == 0)) continue;
+                out->order[out->count++] = p;
+            }
         }
     }
     if (!out->count && out->verdict != GD_NO_PAD) out->verdict = GD_NO_SLOT;

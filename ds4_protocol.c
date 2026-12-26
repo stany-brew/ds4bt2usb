@@ -302,3 +302,99 @@ bool ds5_usb_output_to_bt(const uint8_t *usb_buf, size_t usb_len, uint8_t seq_no
     write_le32(bt_out + DS4_BT_OUTPUT_LEN - 4, crc);
     return true;
 }
+
+/* ---- DualSense presented as a DualShock 4 ---- */
+
+/* 0xA3 of a CUH-ZCT2 pad: build date and time, hardware 0xB408, firmware 0xA007. */
+const uint8_t ds4_firmware_report[DS4_USB_FIRMWARE_LEN] = {
+    0xA3, 'S', 'e', 'p', ' ', '2', '1', ' ', '2', '0', '1', '8', 0, 0, 0, 0, 0,
+    '0', '4', ':', '5', '0', ':', '5', '1', 0, 0, 0, 0, 0, 0, 0, 0,
+    0x00, 0x01, 0x08, 0xB4, 0x01, 0x00, 0x00, 0x00, 0x07, 0xA0, 0x10, 0x20, 0x00, 0xA0, 0x02, 0x00
+};
+
+/* 4 bytes: contact, then x and y of 12 bits each. The DualSense pad is 1920x1080, the DS4 one 1920x942. */
+static void touch_to_ds4(const uint8_t *in, uint8_t *out) {
+    uint32_t y = ((uint32_t)in[2] >> 4) | ((uint32_t)in[3] << 4);
+    y = y * 942 / 1080;
+    out[0] = in[0];
+    out[1] = in[1];
+    out[2] = (uint8_t)((in[2] & 0x0F) | (y & 0x0F) << 4);
+    out[3] = (uint8_t)(y >> 4);
+}
+
+void ds5_input_to_ds4(const uint8_t ds5[DS4_USB_INPUT_LEN], bool full, uint8_t ds4[DS4_USB_INPUT_LEN]) {
+    /* DS4: [1..4] sticks, [5..6] buttons, [7] PS / touchpad / counter, [8..9] triggers, [10..11] time,
+     *      [13..18] gyro, [19..24] accelerometer, [30] battery, [33] touch packets, [34] packet time,
+     *      [35..42] two fingers. */
+    uint8_t out[DS4_USB_INPUT_LEN] = { DS4_REPORT_USB_INPUT };
+    out[30] = 0x08;                                  /* battery full, no cable */
+    out[33] = 1;
+    out[35] = out[39] = 0x80;                        /* no fingers */
+    out[44] = out[48] = out[53] = out[57] = 0x80;    /* the two unused touch packets */
+    if (!full) {
+        memcpy(out + 1, ds5 + 1, 9);
+        memcpy(ds4, out, sizeof(out));
+        return;
+    }
+    /* DualSense: [1..4] sticks, [5..6] triggers, [7] counter, [8..10] buttons, [16..21] gyro,
+     *            [22..27] accelerometer, [28..31] time, [33..40] two fingers, [53] battery. */
+    memcpy(out + 1, ds5 + 1, 4);
+    out[5] = ds5[8];
+    out[6] = ds5[9];
+    out[7] = (uint8_t)((ds5[10] & 0x03) | (ds5[7] & 0x3F) << 2);
+    out[8] = ds5[5];
+    out[9] = ds5[6];
+    uint32_t time = read_le32(ds5 + 28) / 16;        /* 1/3 us -> 16/3 us */
+    out[10] = (uint8_t)time;
+    out[11] = (uint8_t)(time >> 8);
+    memcpy(out + 13, ds5 + 16, 12);
+    uint8_t level = ds5[53] & 0x0F, state = ds5[53] >> 4;
+    if (level > 10) level = 10;
+    if (state == 0) out[30] = (uint8_t)(level * 8 / 10);
+    else out[30] = (uint8_t)(0x10 | (state == 2 ? 11 : level));    /* on a cable: 11 = charged */
+    out[34] = ds5[7];
+    touch_to_ds4(ds5 + 33, out + 35);
+    touch_to_ds4(ds5 + 37, out + 39);
+    memcpy(ds4, out, sizeof(out));
+}
+
+bool ds4_output_to_ds5(const uint8_t *ds4, size_t len, uint8_t ds5[DS5_USB_OUTPUT_LEN]) {
+    if (!ds4 || len < 11 || ds4[0] != DS4_REPORT_USB_OUTPUT) return false;
+    memset(ds5, 0, DS5_USB_OUTPUT_LEN);
+    ds5[0] = DS5_REPORT_USB_OUTPUT;
+    if ((ds4[1] & 0x01) || ds4[4] || ds4[5]) {
+        ds5[1] |= 0x03;                              /* classic rumble */
+        ds5[3] = ds4[4];                             /* right, weak */
+        ds5[4] = ds4[5];                             /* left, strong */
+    }
+    if (ds4[1] & 0x02) {
+        ds5[2] |= 0x04;                              /* lightbar */
+        memcpy(ds5 + 45, ds4 + 6, 3);
+    }
+    return true;
+}
+
+void ds4_usb_input_to_bt(const uint8_t usb[DS4_USB_INPUT_LEN], uint8_t bt[DS4_BT_INPUT_FULL_LEN]) {
+    memset(bt, 0, DS4_BT_INPUT_FULL_LEN);
+    bt[0] = DS4_REPORT_BT_INPUT_FULL;
+    bt[1] = 0xC0;                                    /* HID data with a CRC */
+    memcpy(bt + 3, usb + 1, DS4_USB_INPUT_LEN - 1);
+    write_le32(bt + DS4_BT_INPUT_FULL_LEN - 4, ds4_crc32_with_seed(DS4_BT_CRC_SEED_INPUT, bt, DS4_BT_INPUT_FULL_LEN - 4));
+}
+
+bool ds4_bt_output_to_usb(const uint8_t *bt, size_t len, uint8_t usb[DS4_USB_OUTPUT_LEN]) {
+    if (!bt || len < 13 || bt[0] != DS4_REPORT_BT_OUTPUT) return false;
+    memset(usb, 0, DS4_USB_OUTPUT_LEN);
+    usb[0] = DS4_REPORT_USB_OUTPUT;
+    memcpy(usb + 1, bt + 3, 10);
+    return true;
+}
+
+bool ds5_calib_to_ds4(const uint8_t *ds5, size_t len, uint8_t ds4[DS4_USB_CALIB_LEN]) {
+    /* Bias, gyro ranges, speeds and accelerometer ranges stand in the order of the DS4 USB report. */
+    if (!ds5 || len < 35 || ds5[0] != 0x05) return false;
+    memset(ds4, 0, DS4_USB_CALIB_LEN);
+    ds4[0] = DS4_REPORT_USB_CALIB;
+    memcpy(ds4 + 1, ds5 + 1, 34);
+    return true;
+}

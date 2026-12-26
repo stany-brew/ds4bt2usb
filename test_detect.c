@@ -51,13 +51,23 @@ static void test_decide(void) {
     xi.evidence[PX_WINMM] = EV_STATIC;
     xi.evidence[PX_XINPUT1_4] = EV_STRING;
     gd_decide(&xi, "Game.exe", &r);
-    CHECK(r.verdict == GD_BRIDGE && r.bridge && r.count == 1 && r.order[0] == PX_XINPUT1_4);
+    CHECK(r.verdict == GD_BRIDGE && r.bridge && r.count == 2 && r.order[0] == PX_XINPUT1_4 && r.order[1] == PX_WINMM);
+
+    /* The game's own xinput DLL is in the way: another DLL carries the bridge. */
+    xi.blocked[PX_XINPUT1_4] = true;
+    gd_decide(&xi, "Game.exe", &r);
+    CHECK(r.verdict == GD_BRIDGE && r.count == 1 && r.order[0] == PX_WINMM);
 
     gd_facts_t tr = { .scepad = true };
     gd_decide(&tr, "Transistor.exe", &r);
     CHECK(r.tested && r.bridge && r.order[0] == PX_XINPUT1_4);
 
-    gd_facts_t none = { .xinput910 = true };
+    gd_facts_t old = { .xinput910 = true };
+    old.evidence[PX_VERSION] = EV_STATIC;
+    gd_decide(&old, "Game.exe", &r);
+    CHECK(r.verdict == GD_BRIDGE && r.bridge && r.count == 1 && r.order[0] == PX_VERSION);
+
+    gd_facts_t none = { 0 };
     none.evidence[PX_VERSION] = EV_STATIC;
     gd_decide(&none, "Game.exe", &r);
     CHECK(r.verdict == GD_NO_PAD && !r.bridge && r.count == 1);

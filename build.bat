@@ -34,7 +34,7 @@ for %%P in (winmm version dinput8 dsound winhttp xinput1_3 xinput1_4) do (
     if "%%P"=="xinput1_4" set "XI=-DDS4_XI=%%P"
     gcc -shared -O2 -Wall -Wextra -Wno-cast-function-type !XI! -DDS4_PROXY_NAME="\"%%P.dll\"" ^
         -o "dist\%%P.dll" ^
-        dllmain.c hooks.c xinput_bridge.c "proxies\%%P_proxy.c" "proxies\%%P_stubs.S" ds4_protocol.c "proxies\%%P.def" ^
+        dllmain.c hooks.c xinput_bridge.c stick_fix.c stick_filter.c report_clock.c "proxies\%%P_proxy.c" "proxies\%%P_stubs.S" ds4_protocol.c "proxies\%%P.def" ^
         -lsetupapi -lkernel32 -luser32 -Wl,--subsystem,windows
     if errorlevel 1 (
         echo FAILED: %%P.dll
@@ -58,14 +58,15 @@ if errorlevel 1 (
     echo FAILED: default-manifest.o
     exit /b 1
 )
-gcc -Bbuild/ -O2 -s -Wall -Wextra -o "dist\ds4bt2usb-setup.exe" setup.c setup_gui.c game_detect.c "build\setup_rc.o" ^
-    -lcomctl32 -lcomdlg32 -lshell32 -ladvapi32 -luser32 -lgdi32
+gcc -Bbuild/ -O2 -s -Wall -Wextra -o "dist\ds4bt2usb-setup.exe" setup.c setup_gui.c setup_sticks.c game_detect.c ^
+    pad_reader.c report_clock.c stick_report.c stick_analysis.c stick_filter.c ds4_protocol.c "build\setup_rc.o" ^
+    -lcomctl32 -lcomdlg32 -lshell32 -ladvapi32 -luser32 -lgdi32 -lhid -lsetupapi
 if errorlevel 1 (
     echo FAILED: ds4bt2usb-setup.exe
     exit /b 1
 )
 
-echo [Build] test_protocol.exe, test_detect.exe...
+echo [Build] test_protocol.exe, test_detect.exe, test_stick_filter.exe...
 gcc -O2 -Wall -Wextra -o test_protocol.exe test_protocol.c ds4_protocol.c
 if errorlevel 1 (
     echo TEST BUILD FAILED
@@ -77,15 +78,28 @@ if errorlevel 1 (
     exit /b 1
 )
 
+gcc -O2 -Wall -Wextra -o test_stick_filter.exe test_stick_filter.c stick_filter.c stick_analysis.c
+if errorlevel 1 (
+    echo TEST BUILD FAILED
+    exit /b 1
+)
+
 echo [Test] Running test_protocol.exe...
-test_protocol.exe
+.\test_protocol.exe
+if errorlevel 1 (
+    echo TESTS FAILED
+    exit /b 1
+)
+
+echo [Test] Running test_stick_filter.exe...
+.\test_stick_filter.exe
 if errorlevel 1 (
     echo TESTS FAILED
     exit /b 1
 )
 
 echo [Test] Running test_detect.exe...
-test_detect.exe dist
+.\test_detect.exe dist
 if errorlevel 1 (
     echo TESTS FAILED
     exit /b 1

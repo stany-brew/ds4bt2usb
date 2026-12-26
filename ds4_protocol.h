@@ -92,6 +92,28 @@ void ds5_build_bt_output(
     uint8_t seq_no,
     uint8_t bt_out[DS4_BT_OUTPUT_LEN]);
 
+/* ---- DualSense presented as a DualShock 4 (USB layouts on both sides) ---- */
+#define DS4_USB_CALIB_LEN    37
+#define DS4_USB_FIRMWARE_LEN 49
+
+/* DualSense USB input 0x01 -> DS4 USB input 0x01. full = false: made from the short Bluetooth report,
+ * which has the same layout on both pads and carries only sticks, buttons and triggers. */
+void ds5_input_to_ds4(const uint8_t ds5[DS4_USB_INPUT_LEN], bool full, uint8_t ds4[DS4_USB_INPUT_LEN]);
+
+/* DS4 USB output 0x05 (>= 11 bytes) -> DualSense USB output 0x02. */
+bool ds4_output_to_ds5(const uint8_t *ds4, size_t len, uint8_t ds5[DS5_USB_OUTPUT_LEN]);
+
+/* The same for a game that knows the pad is on Bluetooth. DS4 USB input 0x01 -> Bluetooth input 0x11 with CRC-32. */
+void ds4_usb_input_to_bt(const uint8_t usb[DS4_USB_INPUT_LEN], uint8_t bt[DS4_BT_INPUT_FULL_LEN]);
+
+/* DS4 Bluetooth output 0x11 (>= 13 bytes) -> DS4 USB output 0x05. */
+bool ds4_bt_output_to_usb(const uint8_t *bt, size_t len, uint8_t usb[DS4_USB_OUTPUT_LEN]);
+
+/* DualSense feature 0x05 (calibration) -> DS4 USB feature 0x02. */
+bool ds5_calib_to_ds4(const uint8_t *ds5, size_t len, uint8_t ds4[DS4_USB_CALIB_LEN]);
+
+extern const uint8_t ds4_firmware_report[DS4_USB_FIRMWARE_LEN];   /* DS4 USB feature 0xA3 */
+
 static inline bool ds4_is_vid_pid(uint16_t vid, uint16_t pid) {
     return vid == DS4_VID && (pid == DS4_PID_V1 || pid == DS4_PID_V2);
 }

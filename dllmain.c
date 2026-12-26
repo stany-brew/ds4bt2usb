@@ -25,6 +25,11 @@ static void get_dll_dir(HMODULE self, WCHAR out_dir[MAX_PATH]) {
     }
 }
 
+static int ini_range(const WCHAR *key, int def, int lo, int hi, const WCHAR *ini) {
+    int v = (int)GetPrivateProfileIntW(L"ds4bt2usb", key, def, ini);
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
 void ds4_load_config(HMODULE self) {
     WCHAR dir[MAX_PATH], ini[MAX_PATH];
     get_dll_dir(self, dir);
@@ -33,6 +38,7 @@ void ds4_load_config(HMODULE self) {
     g_cfg.enable_log          = GetPrivateProfileIntW(L"ds4bt2usb", L"EnableLog", 1, ini);
     g_cfg.spoof_device_path   = GetPrivateProfileIntW(L"ds4bt2usb", L"SpoofDevicePath", 1, ini);
     g_cfg.force_pid           = GetPrivateProfileIntW(L"ds4bt2usb", L"ForcePid", 0, ini);
+    g_cfg.ds5_as_ds4          = GetPrivateProfileIntW(L"ds4bt2usb", L"DualSenseAsDualShock4", 0, ini);
     g_cfg.force_version       = GetPrivateProfileIntW(L"ds4bt2usb", L"ForceVersion", 0x0100, ini);
     g_cfg.set_initial_led     = GetPrivateProfileIntW(L"ds4bt2usb", L"SetInitialLed", 1, ini);
     g_cfg.led_r               = GetPrivateProfileIntW(L"ds4bt2usb", L"LedR", 0, ini);
@@ -42,9 +48,26 @@ void ds4_load_config(HMODULE self) {
     g_cfg.hook_loaded_modules = GetPrivateProfileIntW(L"ds4bt2usb", L"HookLoadedModules", 1, ini);
     g_cfg.xinput_bridge       = GetPrivateProfileIntW(L"ds4bt2usb", L"XInputBridge", 0, ini);
 
+    stick_filter_cfg_t *st = &g_cfg.stick;
+    stick_filter_defaults(st);
+    g_cfg.stick_fix     = GetPrivateProfileIntW(L"ds4bt2usb", L"StickFix", 0, ini);
+    st->spike_hold_ms   = ini_range(L"StickSpikeHoldMs", st->spike_hold_ms, 0, 50, ini);
+    st->spike_enable    = st->spike_hold_ms > 0;
+    st->noise_window_ms = ini_range(L"StickNoiseWindowMs", st->noise_window_ms, 0, 40, ini);
+    st->noise_enable    = st->noise_window_ms > 0;
+    st->noise_smooth_ms = ini_range(L"StickNoiseSmoothMs", st->noise_smooth_ms, 0, 50, ini);
+    st->center_auto     = ini_range(L"StickCenterAuto", st->center_auto, 0, 1, ini);
+    st->center[0]       = (float)ini_range(L"StickCenterLX", 128, 88, 168, ini);
+    st->center[1]       = (float)ini_range(L"StickCenterLY", 128, 88, 168, ini);
+    st->center[2]       = (float)ini_range(L"StickCenterRX", 128, 88, 168, ini);
+    st->center[3]       = (float)ini_range(L"StickCenterRY", 128, 88, 168, ini);
+    st->deadzone        = ini_range(L"StickDeadzone", st->deadzone, 0, 60, ini);
+
     if (g_cfg.enable_log) {
-        WCHAR log_path[MAX_PATH];
+        WCHAR log_path[MAX_PATH], prev_path[MAX_PATH];
         wsprintfW(log_path, L"%lsds4bt2usb.log", dir);
+        wsprintfW(prev_path, L"%lsds4bt2usb-prev.log", dir);
+        MoveFileExW(log_path, prev_path, MOVEFILE_REPLACE_EXISTING);  /* the run before may have hung */
         InitializeCriticalSection(&g_log_cs);
         g_log_cs_init = true;
         g_log_file = CreateFileW(log_path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
